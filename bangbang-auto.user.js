@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         bangbang-auto
 // @namespace    local.bangbang.auto
-// @version      0.2.1
-// @description  1) 斗鱼粉丝钓鱼：直接在直播间窗口自动抛竿/收杆，自动选择鱼竿和鱼饵（含抓包学习模式，跨窗口互斥防重复）；2) 全民星推荐：自动寻找有金币的直播间，跳转挂机（自动暂停视频）并按服务端时机自适应领取红包，领完自动关闭直播间。仅在同屏最多 1 个工作直播间、每次请求间隔≥10秒的保守节奏下运行。
+// @version      0.3.0
+// @description  1) 斗鱼粉丝钓鱼：直播间窗口自动抛竿/收杆（收杆失败自动重试），自动选择鱼竿/鱼饵，可选自动购买中级鱼饵（鱼翅不足自动停止），可选自动领取本房图鉴/我的图鉴奖励（陪伴印章）；2) 全民星推荐：自动寻找有金币的直播间，跳转挂机（仅工作页自动暂停视频，不影响你正在看的直播间）并按服务端时机自适应领取红包，领完自动关闭直播间。保守节奏防封：单工作页、请求间隔≥10秒、随机抖动、可单次领取。
 // @author       local
 // @license      MIT
 // @match        https://www.douyu.com/*
@@ -36,6 +36,8 @@
     REELIN:   'https://www.douyu.com/japi/revenuenc/web/actfans/fishing/reelIn',
     USEROD:   'https://www.douyu.com/japi/revenuenc/web/actfans/fishing/useRod',
     ACCLIST:  'https://www.douyu.com/japi/revenuenc/web/actfans/achieve/accList',
+    TAKEACC:  'https://www.douyu.com/japi/revenuenc/web/actfans/achieve/takeAcc',
+    CONVERTOPT: 'https://www.douyu.com/japi/revenuenc/web/actfans/convert/convertOpt',
     CSRF_COOKIE: 'https://www.douyu.com/wgapi/livenc/liveweb/csrfApi/getCsrfCookie',
   };
   const K = {
@@ -43,11 +45,16 @@
     CAPTURE:  'daf_capture_list',
     LEARN_ROD:  'daf_learn_rod',
     LEARN_BAIT: 'daf_learn_bait',
+    LEARN_GUIDE: 'daf_learn_guide',
+    LEARN_BUY:   'daf_learn_buy',
     CSRF_CFG: 'daf_csrf_cfg',
     CLOSE_SIG: 'daf_close_signal',
+    BUY_CNT:  'daf_buy_count',
   };
   const DEF_SETTINGS = {
-    fishing: { autoStart: true, autoStartOnRoom: true, mode: 'all', pollMs: 1500, rodPref: 'best', baitPref: 'best' },
+    fishing: { autoStart: true, autoStartOnRoom: true, mode: 'all', pollMs: 1500, rodPref: 'best', baitPref: 'best',
+               guideAuto: false, guideIntervalMs: 15 * 60 * 1000,
+               autoBuyBait: false, buyDailyCap: 3 },
     star: { autoStart: false, probeLimit: 12, maxAttempts: 5, prewarmMs: 4000,
             idlePollMs: 45000, dailyAction: 'wait', notifyOnClaim: false,
             bagsPerRun: 0, dailyBagCap: 0, jitter: true,
@@ -205,31 +212,31 @@
     let list = [];
     try { list = GM_getValue(K.CAPTURE, []); } catch (e) {}
     if (!Array.isArray(list)) return;
-    let rod = null, bait = null;
+    let rod = null, bait = null, guide = null, buy = null;
     for (let i = list.length - 1; i >= 0; i--) {
       const c = list[i];
       const method = String(c.method || 'GET').toUpperCase();
       if (!rod && /useRod/.test(c.url)) rod = c;
+      if (!guide && method === 'POST' && /takeAcc/.test(c.url)) guide = c;
+      if (!buy && method === 'POST' && /convertOpt|buy/i.test(c.url)) buy = c;
       if (!bait && method === 'POST' && /actfans/.test(c.url) &&
-          !/fishing\/fishing|reelIn|useRod|snatch/.test(c.url) &&
+          !/fishing\/fishing|reelIn|useRod|snatch|takeAcc|convertOpt|buy/i.test(c.url) &&
           (/bait/i.test(c.body) || /bait/i.test(c.url))) bait = c;
     }
-    try {
-      if (rod) {
-        const old = GM_getValue(K.LEARN_ROD, null);
-        if (!old || old.url !== rod.url || old.body !== rod.body) {
-          GM_setValue(K.LEARN_ROD, rod);
-          log('[抓包学习] 已学习鱼竿切换接口: ' + rod.method + ' ' + rod.url, 'success');
+    const learn = (key, tpl, label) => {
+      if (!tpl) return;
+      try {
+        const old = GM_getValue(key, null);
+        if (!old || old.url !== tpl.url || old.body !== tpl.body) {
+          GM_setValue(key, tpl);
+          log('[抓包学习] 已学习' + label + '接口: ' + tpl.method + ' ' + tpl.url, 'success');
         }
-      }
-      if (bait) {
-        const old = GM_getValue(K.LEARN_BAIT, null);
-        if (!old || old.url !== bait.url || old.body !== bait.body) {
-          GM_setValue(K.LEARN_BAIT, bait);
-          log('[抓包学习] 已学习鱼饵切换接口: ' + bait.method + ' ' + bait.url, 'success');
-        }
-      }
-    } catch (e) {}
+      } catch (e) {}
+    };
+    learn(K.LEARN_ROD, rod, '鱼竿切换');
+    learn(K.LEARN_BAIT, bait, '鱼饵切换');
+    learn(K.LEARN_GUIDE, guide, '图鉴领取');
+    learn(K.LEARN_BUY, buy, '鱼饵购买');
   }
   function installCaptureHook() {
     if (captureInstalled) return;
@@ -268,7 +275,7 @@
     } catch (e) {}
   }
 
-  /* 按模板重放已学习的接口：自动替换 rid/ctn/物品ID */
+  /* 按模板重放已学习的接口：自动替换 rid/ctn/物品ID（accType/index 也会被替换为物品ID） */
   function buildReplayBody(tpl, rid, itemId) {
     if (!tpl || !tpl.body) return null;
     let params;
@@ -277,7 +284,7 @@
     params.forEach((v, k) => {
       if (/rid/i.test(k)) out[k] = rid;
       else if (/ctn|ccn|csrf|token/i.test(k)) out[k] = getCcnSync();
-      else if (/rod|bait|fishrod|fishbait|item/i.test(k)) out[k] = String(itemId);
+      else if (/rod|bait|fishrod|fishbait|item|accType|acc_type|index/i.test(k)) out[k] = String(itemId);
       else out[k] = v;
     });
     return new URLSearchParams(out).toString();
@@ -304,7 +311,22 @@
     rodTried: false,
     lockWarnedFish: false,
     lockWarnedStar: false,
+    lastGuideCheck: 0,
+    buyStopped: false,
+    buyToday: 0,
+    buyWarnedOnce: false,
   };
+
+  /* 今日已购买鱼饵次数（按天持久化） */
+  (function loadBuyCount() {
+    try {
+      const o = GM_getValue(K.BUY_CNT, null);
+      if (o && o.day === todayKey()) state.buyToday = Number(o.n) || 0;
+    } catch (e) {}
+  })();
+  function saveBuyCount() {
+    try { GM_setValue(K.BUY_CNT, { day: todayKey(), n: state.buyToday }); } catch (e) {}
+  }
 
   /* ==========================================================================
    * 跨窗口互斥锁：同一房间的钓鱼 / 星推荐只允许一个窗口运行，防止两个窗口重复操作
@@ -452,8 +474,20 @@
     return hit;
   }
 
+  function getBaits(data) {
+    return data && (Array.isArray(data.baits) ? data.baits : (Array.isArray(data.baitList) ? data.baitList : null));
+  }
+
+  function baitStock(b) {
+    for (const k of ['num', 'count', 'remain', 'stock', 'left', 'amount']) {
+      const v = Number(b && b[k]);
+      if (Number.isFinite(v)) return v;
+    }
+    return 0;
+  }
+
   async function ensureBait(data) {
-    const baits = data && (Array.isArray(data.baits) ? data.baits : (Array.isArray(data.baitList) ? data.baitList : null));
+    const baits = getBaits(data);
     if (!baits || !baits.length) return null;
     const inUse = baits.find((b) => b && b.inUse);
     if (inUse) return inUse;
@@ -476,10 +510,73 @@
     const rid = getRoomId();
     const r2 = await pageFetch(CFG.HOMEPAGE + '?rid=' + rid + '&opt=1');
     const d2 = r2.json && Number(r2.json.error) === 0 ? r2.json.data : null;
-    const baits2 = d2 && (Array.isArray(d2.baits) ? d2.baits : (Array.isArray(d2.baitList) ? d2.baitList : null));
+    const baits2 = getBaits(d2);
     const nowInUse = baits2 && baits2.find((b) => b && b.inUse);
     if (nowInUse) { state.baitWarned = false; log('[钓鱼] 鱼饵已切换: ' + (itemName(nowInUse) || nowInUse.id), 'success'); }
     return nowInUse;
+  }
+
+  /* ==========================================================================
+   * 自动购买中级鱼饵（鱼翅不足时自动停止；购买接口参数由抓包学习）
+   * ======================================================================== */
+  async function buyBait(mid) {
+    const rid = getRoomId();
+    const code = mid.code || mid.index || mid.id;
+    let tpl = null;
+    try { tpl = GM_getValue(K.LEARN_BUY, null); } catch (e) {}
+    if (!tpl || !tpl.body) {
+      if (!state.buyWarnedOnce) {
+        state.buyWarnedOnce = true;
+        log('[鱼饵购买] 尚未学习购买接口参数：请在钓鱼/商城页面开启「抓包学习」后手动购买一次中级鱼饵，脚本自动记住并重放。本次跳过购买', 'warn');
+      }
+      return { ok: false, fins: false, unknown: true };
+    }
+    const body = buildReplayBody(tpl, rid, code);
+    const r = await pageFetch(tpl.url, { method: 'POST', headers: FORM_H, body });
+    const j = r.json;
+    if (j && Number(j.error) === 0) {
+      state.buyToday += 1; saveBuyCount();
+      log('[鱼饵购买] ✅ 中级鱼饵购买成功（今日第 ' + state.buyToday + ' 次）', 'success');
+      return { ok: true };
+    }
+    const msg = String((j && j.msg) || '');
+    if (/鱼翅|余额|不足|不够|支付|上限|次数/.test(msg)) return { ok: false, fins: true, msg };
+    log('[鱼饵购买] 购买失败: ' + (j ? JSON.stringify(j) : r.error || '无响应'), 'warn');
+    return { ok: false, fins: false, msg };
+  }
+
+  async function ensureMidBait(data) {
+    const baits = getBaits(data);
+    if (!baits || !baits.length) return;
+    const mid = baits.find((b) => /中级/.test(String(itemName(b))));
+    if (!mid) {
+      log('[鱼饵购买] 鱼饵列表中没有“中级鱼饵”，自动购买功能已停止', 'warn');
+      state.buyStopped = true;
+      return;
+    }
+    const stock = baitStock(mid);
+    if (stock > 0) {
+      if (!mid.inUse) await useBait(mid); // 有库存且未使用 → 切换使用
+      return;
+    }
+    // 库存为 0 → 购买
+    const cap = Math.max(0, Number(state.settings.fishing.buyDailyCap) || 0);
+    if (cap > 0 && state.buyToday >= cap) {
+      state.buyStopped = true;
+      log('[鱼饵购买] 今日已购买 ' + state.buyToday + ' 次，达到上限（' + cap + '），自动购买已停止', 'warn');
+      return;
+    }
+    log('[鱼饵购买] 中级鱼饵库存为 0，尝试自动购买');
+    const res = await buyBait(mid);
+    if (res.ok) {
+      await sleep(1500);
+      await useBait(mid);
+    } else if (res.fins) {
+      state.buyStopped = true;
+      log('[鱼饵购买] 鱼翅不足或达到购买限制（' + (res.msg || '未知') + '），自动购买已停止；将使用现有鱼饵继续钓鱼', 'warn');
+    } else if (res.unknown) {
+      state.buyStopped = true;
+    }
   }
 
   async function ensureRod(data) {
@@ -499,6 +596,12 @@
   }
 
   async function castFish(data) {
+    // 自动购买中级鱼饵（开启时）：库存不足先买再切换使用
+    if (state.settings.fishing.autoBuyBait && !state.buyStopped) {
+      try { await ensureMidBait(data); } catch (e) {
+        log('[鱼饵购买] 购买流程异常: ' + (e && e.message), 'error');
+      }
+    }
     const bait = await ensureBait(data);
     if (!bait) return;
     const rid = getRoomId();
@@ -519,13 +622,20 @@
     log('[钓鱼] 抛竿失败: error=' + j.error + ' msg=' + j.msg, 'warn');
   }
 
-  async function reelIn() {
+  async function reelIn(retriesLeft) {
+    retriesLeft = (retriesLeft === undefined) ? 2 : retriesLeft;
     const rid = getRoomId();
     const body = new URLSearchParams({ ctn: getCcnSync(), rid: rid }).toString();
     const r = await pageFetch(CFG.REELIN, { method: 'POST', headers: FORM_H, body });
     const j = r.json;
     if (!j) { log('[钓鱼] 收杆接口无响应', 'error'); return false; }
     if (Number(j.error) !== 0) {
+      // 1001007 操作失败：稍等后重试（偶发，重试即可成功）
+      if (Number(j.error) === 1001007 && retriesLeft > 0) {
+        log('[钓鱼] 收杆返回 1001007（操作失败），3 秒后重试（剩余 ' + retriesLeft + ' 次）', 'warn');
+        await sleep(3000);
+        return reelIn(retriesLeft - 1);
+      }
       // 再次查询首页确认状态
       const r2 = await pageFetch(CFG.HOMEPAGE + '?rid=' + rid + '&opt=1');
       const d2 = r2.json && Number(r2.json.error) === 0 ? r2.json.data : null;
@@ -534,7 +644,7 @@
         log('[钓鱼] 收杆完成（服务端已复位）');
         return true;
       }
-      log('[钓鱼] 收杆失败: error=' + j.error + ' msg=' + j.msg, 'warn');
+      log('[钓鱼] 收杆失败: error=' + j.error + ' msg=' + j.msg + '（下一轮继续尝试）', 'warn');
       return false;
     }
     state.fishingNow.end = 0;
@@ -554,6 +664,80 @@
     return true;
   }
 
+  /* ==========================================================================
+   * 图鉴自动领取（本房图鉴/我的图鉴 × 每周/永久），防封节奏：15 分钟一轮，每轮最多 5 个，间隔 3~6 秒
+   * ======================================================================== */
+  const GUIDE_COMBOS = [
+    { type: 1, period: 1, label: '我的图鉴·每周' },
+    { type: 1, period: 0, label: '我的图鉴·永久' },
+    { type: 2, period: 1, label: '本房图鉴·每周' },
+    { type: 2, period: 0, label: '本房图鉴·永久' },
+  ];
+  const GUIDE_MAX_PER_RUN = 5;
+
+  function isGuideClaimable(it) {
+    if (!it) return false;
+    if (it.canTake === 1 || it.canTake === true || it.canGet === 1 || it.canGet === true ||
+        it.claimable === 1 || it.claimable === true || it.redDot === 1 || it.hasReward === 1) return true;
+    return false;
+  }
+
+  async function claimGuide(it, combo) {
+    const rid = getRoomId();
+    const accType = it.accType != null ? it.accType : (it.id != null ? it.id : 8);
+    let tpl = null;
+    try { tpl = GM_getValue(K.LEARN_GUIDE, null); } catch (e) {}
+    let url = CFG.TAKEACC, body;
+    if (tpl && tpl.body) {
+      url = tpl.url || CFG.TAKEACC;
+      body = buildReplayBody(tpl, rid, accType);
+    } else {
+      body = new URLSearchParams({ ctn: getCcnSync(), rid: rid, type: String(combo.type), accType: String(accType) }).toString();
+    }
+    const r = await pageFetch(url, { method: 'POST', headers: FORM_H, body });
+    const j = r.json;
+    if (j && Number(j.error) === 0) {
+      log('[图鉴] ✅ 领取成功（' + combo.label + '，accType=' + accType + '）', 'success');
+      return true;
+    }
+    if (j && Number(j.error) !== 0) {
+      // 已领取过/未满足条件的静默跳过，避免刷屏
+      if (!/已领|重复|不能|失败|不存在|无权/.test(String(j.msg || ''))) {
+        log('[图鉴] 领取未成功（' + combo.label + '，accType=' + accType + '）: ' + j.msg, 'warn');
+      }
+    }
+    return false;
+  }
+
+  async function guideCheck() {
+    const rid = getRoomId();
+    if (!rid) return;
+    let claimed = 0;
+    const claimedThisRun = new Set(); // 本轮已尝试领取的类型，防止不同列表重复领同一类型
+    for (const combo of GUIDE_COMBOS) {
+      if (claimed >= GUIDE_MAX_PER_RUN || !state.fishingRunning) break;
+      const r = await pageFetch(CFG.ACCLIST + '?rid=' + rid + '&type=' + combo.type + '&period=' + combo.period);
+      const d = r.json && Number(r.json.error) === 0 ? r.json.data : null;
+      if (!d) {
+        if (r.json && Number(r.json.error) === 1002) return; // 未登录，直接结束本轮
+        continue;
+      }
+      const list = Array.isArray(d.accList) ? d.accList : (Array.isArray(d.list) ? d.list : []);
+      if (!list.length) continue;
+      for (const it of list) {
+        if (claimed >= GUIDE_MAX_PER_RUN || !state.fishingRunning) break;
+        if (!isGuideClaimable(it)) continue;
+        const key = String(it.accType != null ? it.accType : it.id);
+        if (claimedThisRun.has(key)) continue;
+        claimedThisRun.add(key);
+        const ok = await claimGuide(it, combo);
+        if (ok) claimed += 1;
+        await sleep(3000 + Math.floor(Math.random() * 3000)); // 防封：领取间隔 3~6 秒
+      }
+    }
+    if (claimed > 0) log('[图鉴] 本轮共领取 ' + claimed + ' 个图鉴奖励');
+  }
+
   let fishTimer = 0;
   async function fishingLoop() {
     if (!state.fishingRunning) return;
@@ -571,6 +755,12 @@
           return;
         }
         state.lockWarnedFish = false;
+        // 图鉴自动领取：按固定间隔检查（默认 15 分钟一轮）
+        if (state.settings.fishing.guideAuto &&
+            Date.now() - state.lastGuideCheck >= (Number(state.settings.fishing.guideIntervalMs) || 15 * 60 * 1000)) {
+          state.lastGuideCheck = Date.now();
+          try { await guideCheck(); } catch (e) { log('[图鉴] 检查异常: ' + (e && e.message), 'error'); }
+        }
         const r = await pageFetch(CFG.HOMEPAGE + '?rid=' + rid + '&opt=1');
         const j = r.json;
         if (!j) { log('[钓鱼] 钓鱼首页无响应，稍后重试', 'warn'); }
@@ -608,6 +798,9 @@
     state.baitWarned = false;
     state.baitLastTry = 0;
     state.rodTried = false;
+    state.buyStopped = false;
+    state.buyWarnedOnce = false;
+    state.lastGuideCheck = Date.now(); // 启动后先等一个周期再做首次图鉴检查
     log('[钓鱼] 自动钓鱼已启动（模式: ' + state.settings.fishing.mode + '）');
     clearTimeout(fishTimer);
     fishingLoop();
@@ -1046,10 +1239,15 @@
       '</div>' +
       '<div class="daf-view" data-view="set" style="display:none">' +
         '<div class="daf-row"><label>抓包学习模式</label><input type="checkbox" id="dafCapture">' +
-          '<span class="daf-hint">开启后手动切换一次鱼竿/鱼饵，脚本自动记住接口参数</span></div>' +
-        '<div class="daf-row"><label>钓鱼页自动开启</label><input type="checkbox" id="dafFishAuto"></div>' +
+          '<span class="daf-hint">开启后手动切换鱼竿/鱼饵、领取图鉴、购买鱼饵各一次，脚本自动记住接口参数</span></div>' +
         '<div class="daf-row"><label>直播间自动钓鱼</label><input type="checkbox" id="dafAutoRoomFish">' +
-          '<span class="daf-hint">进入直播间即自动钓鱼，无需再开钓鱼页</span></div>' +
+          '<span class="daf-hint">进入直播间即自动钓鱼（面板只在直播间显示）</span></div>' +
+        '<div class="daf-row"><label>图鉴自动领取</label><input type="checkbox" id="dafGuideAuto">' +
+          '<span class="daf-hint">每 15 分钟检查本房/我的图鉴（每周+永久），自动领取可领奖励（含陪伴印章）；每轮最多 5 个、间隔 3~6 秒防封</span></div>' +
+        '<div class="daf-row"><label>自动购买中级鱼饵</label><input type="checkbox" id="dafAutoBuyBait">' +
+          '<span class="daf-hint">每次钓鱼前检查库存，不足自动购买并切换使用；鱼翅不足自动停止。需先用抓包学习手动买一次</span></div>' +
+        '<div class="daf-row"><label>每日购买鱼饵上限</label><input type="number" id="dafBuyCap" min="0" max="50" value="3">' +
+          '<span class="daf-hint">0=不限；建议 1~5，防止误烧鱼翅</span></div>' +
         '<div class="daf-row"><label>星推荐每次探测房间数</label><input type="number" id="dafProbeLimit" min="1" max="30" value="12"></div>' +
         '<div class="daf-row"><label>每个红包最多尝试次数</label><input type="number" id="dafMaxAttempts" min="1" max="5" value="5"></div>' +
         '<div class="daf-row"><label>单次运行红包上限</label><input type="number" id="dafBagsPerRun" min="0" max="500" value="0">' +
@@ -1107,8 +1305,10 @@
     setVal('dafProbeLimit', s.star.probeLimit);
     setVal('dafMaxAttempts', s.star.maxAttempts);
     setVal('dafDailyAction', s.star.dailyAction);
-    setVal('dafFishAuto', s.fishing.autoStart, true);
     setVal('dafAutoRoomFish', s.fishing.autoStartOnRoom, true);
+    setVal('dafGuideAuto', s.fishing.guideAuto, true);
+    setVal('dafAutoBuyBait', s.fishing.autoBuyBait, true);
+    setVal('dafBuyCap', s.fishing.buyDailyCap);
     setVal('dafBagsPerRun', s.star.bagsPerRun);
     setVal('dafDailyBagCap', s.star.dailyBagCap);
     setVal('dafJitter', s.star.jitter, true);
@@ -1125,11 +1325,14 @@
     s.star.probeLimit = Math.min(30, Math.max(1, Number(panel.querySelector('#dafProbeLimit').value) || 12));
     s.star.maxAttempts = Math.min(5, Math.max(1, Number(panel.querySelector('#dafMaxAttempts').value) || 5));
     s.star.dailyAction = panel.querySelector('#dafDailyAction').value;
-    s.fishing.autoStart = panel.querySelector('#dafFishAuto').checked;
     s.fishing.autoStartOnRoom = panel.querySelector('#dafAutoRoomFish').checked;
+    s.fishing.guideAuto = panel.querySelector('#dafGuideAuto').checked;
+    s.fishing.autoBuyBait = panel.querySelector('#dafAutoBuyBait').checked;
+    s.fishing.buyDailyCap = Math.min(50, Math.max(0, Number(panel.querySelector('#dafBuyCap').value) || 0));
     s.star.bagsPerRun = Math.min(500, Math.max(0, Number(panel.querySelector('#dafBagsPerRun').value) || 0));
     s.star.dailyBagCap = Math.min(500, Math.max(0, Number(panel.querySelector('#dafDailyBagCap').value) || 0));
     s.star.jitter = panel.querySelector('#dafJitter').checked;
+    if (s.fishing.autoBuyBait) state.buyStopped = false; // 重新开启时重置“已停止购买”状态
     saveSettings(s);
     log('[设置] 已保存');
   }
@@ -1253,19 +1456,21 @@
       initWorkerSafety();
       return;
     }
-    // 仅在直播间顶层页面或钓鱼页面运行；其他页面（个人中心等）不初始化
-    if (!isTopWindow() && !isFishPage()) return;
+    // 钓鱼页：只保留抓包学习能力（不显示面板、不自动钓鱼），所有操作都在直播间窗口完成
+    if (isFishPage()) {
+      installCaptureHook();
+      return;
+    }
+    // 仅在直播间顶层页面运行；其他页面（个人中心等）不初始化
+    if (!isTopWindow()) return;
     installCaptureHook();
     registerMenus();
     buildPanel();
     updateButtons();
-    log('bangbang-auto 已加载。钓鱼页自动开启：' + (state.settings.fishing.autoStart ? '是' : '否') +
-        '；直播间自动钓鱼：' + (state.settings.fishing.autoStartOnRoom ? '是' : '否') +
+    log('bangbang-auto 已加载。直播间自动钓鱼：' + (state.settings.fishing.autoStartOnRoom ? '是' : '否') +
         '；建议先用「验证数据抓取」按钮做一次自检');
-    if (isFishPage() && state.settings.fishing.autoStart) {
-      setTimeout(startFishing, 2000);
-    } else if (isTopWindow() && state.settings.fishing.autoStartOnRoom) {
-      // 直播间顶层页面：等真实房间号解析出来再启动（靓号房间可能延迟几秒）
+    if (state.settings.fishing.autoStartOnRoom) {
+      // 等真实房间号解析出来再启动（靓号房间可能延迟几秒）
       let tries = 0;
       const t = setInterval(() => {
         tries += 1;
