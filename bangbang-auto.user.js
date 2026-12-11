@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         bangbang-auto
 // @namespace    local.bangbang.auto
-// @version      0.4.4
+// @version      0.4.6
 // @description  1) 斗鱼粉丝钓鱼：直播间窗口自动抛竿/收杆（收杆失败自动重试），自动选择鱼竿/鱼饵，可选自动购买中级鱼饵（鱼翅不足自动停止），可选自动领取本房图鉴/我的图鉴奖励（陪伴印章）；2) 全民星推荐：自动寻找有金币的直播间，跳转挂机（仅工作页自动暂停视频，不影响你正在看的直播间）并按服务端时机自适应领取红包，领完自动关闭直播间。保守节奏防封：单工作页、请求间隔≥10秒、随机抖动、可单次领取。
 // @author       local
 // @license      MIT
@@ -39,6 +39,7 @@
     ROOMACCLIST: 'https://www.douyu.com/japi/revenuenc/web/actfans/achieve/roomAccList',
     TAKEACC:  'https://www.douyu.com/japi/revenuenc/web/actfans/achieve/takeAcc',
     CHANGEBAIT: 'https://www.douyu.com/japi/revenuenc/web/actfans/fishing/changeBait',
+    GIFT_DONATE: 'https://www.douyu.com/japi/gift/donate/mainsite/v3',
     CONVERTOPT: 'https://www.douyu.com/japi/revenuenc/web/actfans/convert/convertOpt',
     CSRF_COOKIE: 'https://www.douyu.com/wgapi/livenc/liveweb/csrfApi/getCsrfCookie',
   };
@@ -60,7 +61,7 @@
   const DEF_SETTINGS = {
     fishing: { autoStart: true, autoStartOnRoom: true, mode: 'all', pollMs: 1500, rodPref: 'best', baitPref: 'best',
                guideAuto: false, guideIntervalMs: 15 * 60 * 1000,
-               autoBuyBait: false, buyDailyCap: 3, midBaitId: 2 },
+               autoBuyBait: false, buyDailyCap: 3, midBaitId: 2, hookGiftId: 25008 },
     star: { autoStart: false, probeLimit: 12, maxAttempts: 5, prewarmMs: 4000,
             idlePollMs: 45000, dailyAction: 'wait', notifyOnClaim: false,
             bagsPerRun: 0, dailyBagCap: 0, jitter: true,
@@ -719,8 +720,10 @@
     const d2 = r2.json && Number(r2.json.error) === 0 ? r2.json.data : null;
     const baits2 = getBaits(d2);
     const nowInUse = baits2 && baits2.find((b) => b && b.inUse);
-    if (nowInUse) { state.baitWarned = false; log('[钓鱼] 鱼饵已切换: ' + baitName(nowInUse), 'success'); }
-    return nowInUse;
+    if (nowInUse) { state.baitWarned = false; log('[钓鱼] 鱼饵已切换: ' + baitName(nowInUse), 'success'); return nowInUse; }
+    // 服务端没有回显 inUse：按“已切换”处理并继续抛竿，避免每轮反复切换
+    log('[钓鱼] 服务端尚未回显鱼饵使用状态，按已切换处理并尝试抛竿', 'warn');
+    return want;
   }
 
   /* ==========================================================================
@@ -737,11 +740,13 @@
     const msg = String((j && j.msg) || '');
     if (/鱼翅|余额|不足|不够|支付|上限|次数|失败/.test(msg)) return { ok: false, fins: true, msg };
     log('[鱼饵购买] 购买失败: ' + (j ? JSON.stringify(j) : r.error || '无响应'), 'warn');
-    return { ok: false, fins: false, msg };
+    return { ok: false, fins: false, msg, noJson: !j };
   }
 
   async function buyBait(mid, data, manual) {
     const rid = getRoomId();
+    const giftId = Number(state.settings.fishing.hookGiftId) || 25008;
+    const bizId = Number(state.settings.fishing.midBaitId) || 2;
     let tpl = null;
     try { tpl = GM_getValue(K.LEARN_BUY, null); } catch (e) {}
     // 1) 抓包学习到的模板优先
@@ -749,32 +754,42 @@
       const code = mid.code || mid.index || mid.id;
       const body = buildReplayBody(tpl, rid, code);
       const r = await pageFetch(tpl.url, { method: 'POST', headers: FORM_H, body });
-      return handleBuyResponse(r);
+      const res = handleBuyResponse(r);
+      if (res.ok || res.fins) return res;
+      log('[鱼饵购买] 学习模板购买失败，改走好运鱼钩赠送通道', 'warn');
     }
-    // 2) 未学习：自动从首页数据里找“好运鱼钩”商品代码，走通用商城接口 convert/convertOpt
+    // 2) 现网确认通道：给直播间赠送“好运鱼钩”礼物（1 个 = 中级鱼饵×100）
+    //    现网抓包样本：giftId=25008&giftCount=1&roomId=X&bizExt={"type":"fishingBait","bizId":2}&skinId=0
+    const bizExt = JSON.stringify({ type: 'fishingBait', bizId: bizId });
+    const giftBody = new URLSearchParams({
+      giftId: String(giftId), giftCount: '1', roomId: rid, bizExt: bizExt, skinId: '0',
+    }).toString();
+    log('[鱼饵购买] 通过赠送好运鱼钩购买（giftId=' + giftId + '，1 个 = 中级鱼饵×100）');
+    const gr = await pageFetch(CFG.GIFT_DONATE, { method: 'POST', headers: FORM_H, body: giftBody });
+    const gres = handleBuyResponse(gr);
+    if (gres.ok || gres.fins || gres.noJson) return gres; // noJson 时避免重复购买
+    // 3) 兜底：商城兑换 convert/convertOpt
     const hook = findShopItem(data, /好运鱼钩/);
     if (hook) {
       const code = hook.value || hook.index || hook.code || hook.id;
-      if (!code) {
-        log('[鱼饵购买] 找到“好运鱼钩”但无商品代码，无法购买（可开抓包学习手动买一次）', 'warn');
-        return { ok: false, fins: false, msg: '无商品代码' };
+      if (code) {
+        log('[鱼饵购买] 赠送通道失败，改走商城兑换（index=' + code + '）', 'warn');
+        const body = new URLSearchParams({ ctn: getCcnSync(), rid: rid, index: String(code) }).toString();
+        const r = await pageFetch(CFG.CONVERTOPT, { method: 'POST', headers: FORM_H, body });
+        return handleBuyResponse(r);
       }
-      log('[鱼饵购买] 找到商品“好运鱼钩”（代码: ' + code + '），尝试购买');
-      const body = new URLSearchParams({ ctn: getCcnSync(), rid: rid, index: String(code) }).toString();
-      const r = await pageFetch(CFG.CONVERTOPT, { method: 'POST', headers: FORM_H, body });
-      return handleBuyResponse(r);
     }
-    // 3) 都拿不到：手动点击时打开商城页面引导
+    // 4) 都拿不到：手动点击时打开商城页面引导
     if (manual) {
-      log('[鱼饵购买] 未在首页数据中找到“好运鱼钩”商品。已尝试打开商城页面，请开启「抓包学习」后手动购买一次，脚本将记住参数', 'warn');
+      log('[鱼饵购买] 所有购买通道均未成功。已打开商城页面，请开启「抓包学习」后手动购买一次好运鱼钩，脚本将记住参数', 'warn');
       try { window.open('https://www.douyu.com/pages/fish-act/shop?rid=' + rid, '_blank'); } catch (e) {}
     } else {
       if (!state.buyWarnedOnce) {
         state.buyWarnedOnce = true;
-        log('[鱼饵购买] 未在首页数据中找到“好运鱼钩”。请到商城手动购买一次（开启抓包学习），脚本将自动记住参数', 'warn');
+        log('[鱼饵购买] 所有购买通道均未成功。请到钓鱼界面手动兑换一次鱼饵（开启抓包学习），脚本会自动记住参数', 'warn');
       }
     }
-    return { ok: false, fins: false, msg: '未找到商品', unknown: true };
+    return { ok: false, fins: false, msg: '未找到可用购买通道', unknown: true };
   }
 
   async function ensureMidBait(data, manual, demand) {
@@ -793,6 +808,7 @@
     const stockInfo = baitStockInfo(mid);
     if (stockInfo.known && stockInfo.value > 0) {
       if (!mid.inUse) await useBait(mid); // 有库存且未使用 → 切换使用
+      if (manual) log('[鱼饵购买] 当前中级鱼饵库存 ' + stockInfo.value + '，无需购买，已确保使用中');
       return;
     }
     if (!stockInfo.known && !demand && !manual) {
@@ -862,12 +878,6 @@
 
   async function castFish(data) {
     logHomePageShape(data);
-    // 自动购买中级鱼饵（开启时）：库存不足先买好运鱼钩再切换使用
-    if (state.settings.fishing.autoBuyBait && !state.buyStopped) {
-      try { await ensureMidBait(data); } catch (e) {
-        log('[鱼饵购买] 购买流程异常: ' + (e && e.message), 'error');
-      }
-    }
     const bait = await ensureBait(data);
     if (!bait) return;
     const rid = getRoomId();
@@ -1647,7 +1657,9 @@
         '<div class="daf-row"><label>图鉴自动领取</label><input type="checkbox" id="dafGuideAuto">' +
           '<span class="daf-hint">每 15 分钟检查本房/我的图鉴（每周+永久），自动领取可领奖励（含陪伴印章）；每轮最多 5 个、间隔 3~6 秒防封</span></div>' +
         '<div class="daf-row"><label>自动购买中级鱼饵</label><input type="checkbox" id="dafAutoBuyBait">' +
-          '<span class="daf-hint">每次钓鱼前检查库存，不足自动购买并切换使用；鱼翅不足自动停止。需先用抓包学习手动买一次</span></div>' +
+          '<span class="daf-hint">库存不足时自动购买（赠送好运鱼钩礼物，1 个 = 中级鱼饵×100）并切换使用；鱼翅不足自动停止</span></div>' +
+        '<div class="daf-row"><label>好运鱼钩礼物ID</label><input type="number" id="dafHookGiftId" min="1" max="9999999" value="25008">' +
+          '<span class="daf-hint">现网抓包确认 giftId=25008（若斗鱼改版导致购买失败，改这里或开抓包学习手动买一次）</span></div>' +
         '<div class="daf-row"><label>每日购买鱼饵上限</label><input type="number" id="dafBuyCap" min="0" max="50" value="3">' +
           '<span class="daf-hint">0=不限；建议 1~5，防止误烧鱼翅</span></div>' +
         '<div class="daf-row"><label>星推荐每次探测房间数</label><input type="number" id="dafProbeLimit" min="1" max="30" value="12"></div>' +
@@ -1717,6 +1729,7 @@
     setVal('dafAutoRoomFish', s.fishing.autoStartOnRoom, true);
     setVal('dafGuideAuto', s.fishing.guideAuto, true);
     setVal('dafAutoBuyBait', s.fishing.autoBuyBait, true);
+    setVal('dafHookGiftId', s.fishing.hookGiftId);
     setVal('dafBuyCap', s.fishing.buyDailyCap);
     setVal('dafBagsPerRun', s.star.bagsPerRun);
     setVal('dafDailyBagCap', s.star.dailyBagCap);
@@ -1738,6 +1751,7 @@
     s.fishing.autoStartOnRoom = panel.querySelector('#dafAutoRoomFish').checked;
     s.fishing.guideAuto = panel.querySelector('#dafGuideAuto').checked;
     s.fishing.autoBuyBait = panel.querySelector('#dafAutoBuyBait').checked;
+    s.fishing.hookGiftId = Math.min(9999999, Math.max(1, Number(panel.querySelector('#dafHookGiftId').value) || 25008));
     s.fishing.buyDailyCap = Math.min(50, Math.max(0, Number(panel.querySelector('#dafBuyCap').value) || 0));
     s.star.bagsPerRun = Math.min(500, Math.max(0, Number(panel.querySelector('#dafBagsPerRun').value) || 0));
     s.star.dailyBagCap = Math.min(500, Math.max(0, Number(panel.querySelector('#dafDailyBagCap').value) || 0));
