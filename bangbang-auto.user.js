@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         bangbang-auto
 // @namespace    local.bangbang.auto
-// @version      0.4.1
+// @version      0.4.2
 // @description  1) 斗鱼粉丝钓鱼：直播间窗口自动抛竿/收杆（收杆失败自动重试），自动选择鱼竿/鱼饵，可选自动购买中级鱼饵（鱼翅不足自动停止），可选自动领取本房图鉴/我的图鉴奖励（陪伴印章）；2) 全民星推荐：自动寻找有金币的直播间，跳转挂机（仅工作页自动暂停视频，不影响你正在看的直播间）并按服务端时机自适应领取红包，领完自动关闭直播间。保守节奏防封：单工作页、请求间隔≥10秒、随机抖动、可单次领取。
 // @author       local
 // @license      MIT
@@ -36,7 +36,9 @@
     REELIN:   'https://www.douyu.com/japi/revenuenc/web/actfans/fishing/reelIn',
     USEROD:   'https://www.douyu.com/japi/revenuenc/web/actfans/fishing/useRod',
     ACCLIST:  'https://www.douyu.com/japi/revenuenc/web/actfans/achieve/accList',
+    ROOMACCLIST: 'https://www.douyu.com/japi/revenuenc/web/actfans/achieve/roomAccList',
     TAKEACC:  'https://www.douyu.com/japi/revenuenc/web/actfans/achieve/takeAcc',
+    CHANGEBAIT: 'https://www.douyu.com/japi/revenuenc/web/actfans/fishing/changeBait',
     CONVERTOPT: 'https://www.douyu.com/japi/revenuenc/web/actfans/convert/convertOpt',
     CSRF_COOKIE: 'https://www.douyu.com/wgapi/livenc/liveweb/csrfApi/getCsrfCookie',
   };
@@ -498,11 +500,20 @@
     const rid = getRoomId();
     let tpl = null;
     try { tpl = GM_getValue(K.LEARN_BAIT, null); } catch (e) {}
+    let url = CFG.CHANGEBAIT, body;
     if (tpl && tpl.body) {
-      const body = buildReplayBody(tpl, rid, bait.id != null ? bait.id : bait.baitId);
-      const r = await pageFetch(tpl.url, { method: 'POST', headers: FORM_H, body });
-      if (r.json && Number(r.json.error) === 0) return true;
+      url = tpl.url || CFG.CHANGEBAIT;
+      body = buildReplayBody(tpl, rid, bait.id != null ? bait.id : bait.baitId);
+    } else {
+      // 默认通道：fishing/changeBait（现网抓包确认：ctn&rid&baitId）
+      body = new URLSearchParams({ ctn: getCcnSync(), rid: rid, baitId: String(bait.id != null ? bait.id : bait.baitId) }).toString();
     }
+    const r = await pageFetch(url, { method: 'POST', headers: FORM_H, body });
+    if (r.json && Number(r.json.error) === 0) {
+      log('[钓鱼] 已切换鱼饵: ' + (itemName(bait) || bait.id));
+      return true;
+    }
+    if (r.json) log('[钓鱼] 切换鱼饵失败: ' + JSON.stringify(r.json), 'warn');
     // 兜底：钓鱼页面上按“使用”按钮文本模拟点击
     const clicked = tryClickUseButton(itemName(bait));
     if (clicked) { await sleep(800); return true; }
@@ -815,46 +826,60 @@
   }
 
   /* ==========================================================================
-   * 图鉴自动领取（本房图鉴/我的图鉴 × 每周/永久），防封节奏：15 分钟一轮，每轮最多 5 个，间隔 3~6 秒
+   * 图鉴自动领取：我的图鉴(accList) + 本房图鉴(roomAccList) × type1/2 × 每周/永久
+   * 现网抓包确认 takeAcc 参数：ctn&count=1&type&period&accType&fishId&rid
+   * 防封节奏：15 分钟一轮，每轮最多 5 个，间隔 3~6 秒，失败类型本轮记忆跳过
    * ======================================================================== */
   const GUIDE_COMBOS = [
-    { type: 1, period: 1, label: '我的图鉴·每周' },
-    { type: 1, period: 0, label: '我的图鉴·永久' },
-    { type: 2, period: 1, label: '本房图鉴·每周' },
-    { type: 2, period: 0, label: '本房图鉴·永久' },
+    { url: 'acc', type: 1, period: 1, label: '我的图鉴·类型1·每周' },
+    { url: 'acc', type: 1, period: 0, label: '我的图鉴·类型1·永久' },
+    { url: 'acc', type: 2, period: 1, label: '我的图鉴·类型2·每周' },
+    { url: 'acc', type: 2, period: 0, label: '我的图鉴·类型2·永久' },
+    { url: 'room', type: 1, period: 1, label: '本房图鉴·类型1·每周' },
+    { url: 'room', type: 1, period: 0, label: '本房图鉴·类型1·永久' },
+    { url: 'room', type: 2, period: 1, label: '本房图鉴·类型2·每周' },
+    { url: 'room', type: 2, period: 0, label: '本房图鉴·类型2·永久' },
   ];
   const GUIDE_MAX_PER_RUN = 5;
+  const guideFailedKeys = new Set(); // 本会话领取失败的类型（避免反复无效请求）
+  const guideSampleLogged = new Set(); // 已输出过条目示例的列表
 
   function isGuideClaimable(it) {
     if (!it) return false;
     if (it.canTake === 1 || it.canTake === true || it.canGet === 1 || it.canGet === true ||
-        it.claimable === 1 || it.claimable === true || it.redDot === 1 || it.hasReward === 1) return true;
+        it.claimable === 1 || it.claimable === true || it.redDot === 1 || it.hasReward === 1 ||
+        it.takeFlag === 1 || it.claimFlag === 1 || it.rewardFlag === 1 || it.isCanTake === 1) return true;
+    // 常见点亮结构：status=1 且带 fishId/accType（现网 roomAccList 样本即如此）。
+    // 领取条件不符时服务端会拒绝，脚本会记入失败集合并跳过，无副作用。
+    if (it.fishId && it.accType != null && Number(it.status) === 1) return true;
     return false;
   }
 
   async function claimGuide(it, combo) {
     const rid = getRoomId();
-    const accType = it.accType != null ? it.accType : (it.id != null ? it.id : 8);
-    let tpl = null;
-    try { tpl = GM_getValue(K.LEARN_GUIDE, null); } catch (e) {}
-    let url = CFG.TAKEACC, body;
-    if (tpl && tpl.body) {
-      url = tpl.url || CFG.TAKEACC;
-      body = buildReplayBody(tpl, rid, accType);
-    } else {
-      body = new URLSearchParams({ ctn: getCcnSync(), rid: rid, type: String(combo.type), accType: String(accType) }).toString();
-    }
-    const r = await pageFetch(url, { method: 'POST', headers: FORM_H, body });
+    const accType = it.accType != null ? it.accType : 8;
+    const fishId = it.fishId != null ? it.fishId : it.id;
+    const type = it.type != null ? it.type : combo.type;
+    const period = it.period != null ? it.period : combo.period;
+    // 现网抓包参数：ctn&count=1&type&period&accType&fishId&rid
+    const body = new URLSearchParams({
+      ctn: getCcnSync(), count: '1',
+      type: String(type), period: String(period),
+      accType: String(accType), fishId: String(fishId), rid: rid,
+    }).toString();
+    const r = await pageFetch(CFG.TAKEACC, { method: 'POST', headers: FORM_H, body });
     const j = r.json;
     if (j && Number(j.error) === 0) {
-      log('[图鉴] ✅ 领取成功（' + combo.label + '，accType=' + accType + '）', 'success');
+      log('[图鉴] ✅ 领取成功（' + combo.label + '，' + (it.name || ('fishId=' + fishId)) + '）', 'success');
       return true;
     }
-    if (j && Number(j.error) !== 0) {
-      // 已领取过/未满足条件的静默跳过，避免刷屏
-      if (!/已领|重复|不能|失败|不存在|无权/.test(String(j.msg || ''))) {
-        log('[图鉴] 领取未成功（' + combo.label + '，accType=' + accType + '）: ' + j.msg, 'warn');
-      }
+    const msg = String((j && j.msg) || '无响应');
+    if (/已领|重复|不能|失败|不存在|无权|未点亮|条件/.test(msg)) {
+      // 已领过/不满足条件：静默记入失败集合，本轮不再重试该类型
+      guideFailedKeys.add(String(accType) + ':' + String(fishId));
+    } else {
+      log('[图鉴] 领取未成功（' + combo.label + '，' + (it.name || ('fishId=' + fishId)) + '）: ' + msg, 'warn');
+      guideFailedKeys.add(String(accType) + ':' + String(fishId));
     }
     return false;
   }
@@ -863,10 +888,11 @@
     const rid = getRoomId();
     if (!rid) return;
     let claimed = 0;
-    const claimedThisRun = new Set(); // 本轮已尝试领取的类型，防止不同列表重复领同一类型
+    const claimedThisRun = new Set();
     for (const combo of GUIDE_COMBOS) {
-      if (claimed >= GUIDE_MAX_PER_RUN || !state.fishingRunning) break;
-      const r = await pageFetch(CFG.ACCLIST + '?rid=' + rid + '&type=' + combo.type + '&period=' + combo.period);
+      if (claimed >= GUIDE_MAX_PER_RUN) break;
+      const listUrl = combo.url === 'room' ? CFG.ROOMACCLIST : CFG.ACCLIST;
+      const r = await pageFetch(listUrl + '?rid=' + rid + '&type=' + combo.type + '&period=' + combo.period);
       const d = r.json && Number(r.json.error) === 0 ? r.json.data : null;
       if (!d) {
         if (r.json && Number(r.json.error) === 1002) return; // 未登录，直接结束本轮
@@ -874,24 +900,26 @@
       }
       const list = Array.isArray(d.accList) ? d.accList : (Array.isArray(d.list) ? d.list : []);
       if (!list.length) continue;
-      if (!state.guideLogged) {
-        state.guideLogged = true;
+      if (!guideSampleLogged.has(combo.url + combo.type + combo.period)) {
+        guideSampleLogged.add(combo.url + combo.type + combo.period);
         try {
-          log('[图鉴] ' + combo.label + ' 共 ' + list.length + ' 条，条目示例: ' + JSON.stringify(list[0]).slice(0, 400), 'warn');
+          log('[图鉴] 条目示例(' + combo.label + '，共 ' + list.length + ' 条): ' + JSON.stringify(list[0]).slice(0, 400), 'warn');
         } catch (e) {}
       }
       for (const it of list) {
-        if (claimed >= GUIDE_MAX_PER_RUN || !state.fishingRunning) break;
+        if (claimed >= GUIDE_MAX_PER_RUN) break;
         if (!isGuideClaimable(it)) continue;
-        const key = String(it.accType != null ? it.accType : it.id);
-        if (claimedThisRun.has(key)) continue;
+        const key = String(it.accType != null ? it.accType : it.id) + ':' + String(it.fishId != null ? it.fishId : '');
+        if (claimedThisRun.has(key) || guideFailedKeys.has(key)) continue;
         claimedThisRun.add(key);
         const ok = await claimGuide(it, combo);
         if (ok) claimed += 1;
+        else guideFailedKeys.add(key);
         await sleep(3000 + Math.floor(Math.random() * 3000)); // 防封：领取间隔 3~6 秒
       }
     }
     if (claimed > 0) log('[图鉴] 本轮共领取 ' + claimed + ' 个图鉴奖励');
+    else log('[图鉴] 本轮没有可领取的图鉴奖励（若认为有可领的，请把上方「条目示例」日志发我核对）');
   }
 
   let fishTimer = 0;
