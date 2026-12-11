@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         bangbang-auto
 // @namespace    local.bangbang.auto
-// @version      0.4.2
+// @version      0.4.3
 // @description  1) 斗鱼粉丝钓鱼：直播间窗口自动抛竿/收杆（收杆失败自动重试），自动选择鱼竿/鱼饵，可选自动购买中级鱼饵（鱼翅不足自动停止），可选自动领取本房图鉴/我的图鉴奖励（陪伴印章）；2) 全民星推荐：自动寻找有金币的直播间，跳转挂机（仅工作页自动暂停视频，不影响你正在看的直播间）并按服务端时机自适应领取红包，领完自动关闭直播间。保守节奏防封：单工作页、请求间隔≥10秒、随机抖动、可单次领取。
 // @author       local
 // @license      MIT
@@ -55,11 +55,12 @@
     CLAIM_CMD: 'daf_claim_cmd',
     CLAIM_RES: 'daf_claim_res',
     PANEL_POS: 'daf_panel_pos',
+    SHOP_ITEMS: 'daf_shop_items',
   };
   const DEF_SETTINGS = {
     fishing: { autoStart: true, autoStartOnRoom: true, mode: 'all', pollMs: 1500, rodPref: 'best', baitPref: 'best',
                guideAuto: false, guideIntervalMs: 15 * 60 * 1000,
-               autoBuyBait: false, buyDailyCap: 3 },
+               autoBuyBait: false, buyDailyCap: 3, midBaitId: 2 },
     star: { autoStart: false, probeLimit: 12, maxAttempts: 5, prewarmMs: 4000,
             idlePollMs: 45000, dailyAction: 'wait', notifyOnClaim: false,
             bagsPerRun: 0, dailyBagCap: 0, jitter: true,
@@ -222,7 +223,7 @@
     try { list = GM_getValue(K.CAPTURE, []); } catch (e) {}
     if (!Array.isArray(list)) list = [];
     list.push(entry);
-    if (list.length > 50) list = list.slice(-50);
+    if (list.length > 100) list = list.slice(-100);
     try { GM_setValue(K.CAPTURE, list); } catch (e) {}
     classifyCaptures();
   }
@@ -280,18 +281,62 @@
     try { list = GM_getValue(K.CAPTURE, []); } catch (e) {}
     if (!Array.isArray(list) || !list.length) {
       log('[抓包] 抓包记录为空。请先在设置开启「抓包学习模式」，再到钓鱼/图鉴/商城页面手动操作一次', 'warn');
-      return;
+    } else {
+      log('[抓包] 共 ' + list.length + ' 条记录，最近 30 条如下（★=疑似购买/商城请求）：');
+      for (const c of list.slice(-30)) {
+        const t = new Date(c.ts).toLocaleTimeString('zh-CN', { hour12: false });
+        const star = /buy|shop|convert|order|pay|prop|goods/i.test(c.url) ? '★ ' : '';
+        log('[抓包] ' + star + t + ' ' + c.method + ' ' + c.url + (c.body ? '  参数: ' + String(c.body).slice(0, 200) : ''));
+      }
     }
-    log('[抓包] 共 ' + list.length + ' 条记录，最近 20 条如下：');
-    for (const c of list.slice(-20)) {
-      const t = new Date(c.ts).toLocaleTimeString('zh-CN', { hour12: false });
-      log('[抓包] ' + t + ' ' + c.method + ' ' + c.url + (c.body ? '  参数: ' + String(c.body).slice(0, 200) : ''));
-    }
+    try {
+      const shop = GM_getValue(K.SHOP_ITEMS, null);
+      if (Array.isArray(shop) && shop.length) {
+        log('[商城] 已采集商品列表: ' + shop.map((x) => x.text + '(' + x.code + ')').join('；'));
+      } else {
+        log('[商城] 尚未采集商品列表：打开一次钓鱼商城页面（/pages/fish-act/shop）即可自动采集', 'warn');
+      }
+    } catch (e) {}
   }
   function clearCaptures() {
     try { GM_setValue(K.CAPTURE, []); } catch (e) {}
     log('[抓包] 抓包记录已清空（已学习的接口模板保留）');
   }
+  /* 商城商品采集：访问钓鱼商城页时自动抓取“商品编码↔名称”（购买好运鱼钩需要） */
+  function scrapeShopItems() {
+    try {
+      const items = [];
+      const push = (code, text) => {
+        if (!code) return;
+        items.push({ code: String(code), text: String(text || '').slice(0, 40) });
+      };
+      for (const o of Array.from(document.querySelectorAll('option') || [])) {
+        const v = String(o.value || '');
+        const t = String(o.textContent || '');
+        if (/^(PROP_|FREE_PROP_|YC_|BAIT_|HOOK_)/i.test(v) || /鱼钩|鱼饵|印章|水手|心动卡/.test(t)) push(v, t);
+      }
+      for (const n of Array.from(document.querySelectorAll('[data-value],[data-code],[data-index]') || [])) {
+        const v = String(n.getAttribute('data-value') || n.getAttribute('data-code') || n.getAttribute('data-index') || '');
+        if (/^(PROP_|FREE_PROP_|YC_|BAIT_|HOOK_)/i.test(v)) push(v, n.textContent);
+      }
+      if (!items.length) return;
+      const uniq = [];
+      const seen = new Set();
+      for (const it of items) {
+        const key = it.code + '|' + it.text;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        uniq.push(it);
+      }
+      let old = [];
+      try { old = GM_getValue(K.SHOP_ITEMS, []); } catch (e) {}
+      if (JSON.stringify(old) !== JSON.stringify(uniq)) {
+        try { GM_setValue(K.SHOP_ITEMS, uniq.slice(0, 60)); } catch (e) {}
+        log('[商城] 已采集商品列表 ' + uniq.length + ' 项（含编码），购买鱼饵将使用其中的“好运鱼钩”', 'success');
+      }
+    } catch (e) {}
+  }
+
   function installCaptureHook() {
     if (captureInstalled) return;
     captureInstalled = true;
@@ -477,7 +522,17 @@
     return list[list.length - 1]; // 'last'
   }
 
+  /* 鱼饵 id → 名称映射（现网 baits 条目只有 id，没有 name 字段） */
+  const BAIT_NAMES = { 1: '普通鱼饵', 2: '中级鱼饵' };
+
   function itemName(it) { return (it && (it.name || it.title)) || (it && it.id) || ''; }
+  function baitName(b) {
+    if (!b) return '';
+    const n = b.name || b.title || b.baitName || '';
+    if (n) return String(n);
+    const mapped = BAIT_NAMES[Number(b.id)];
+    return mapped || String(b.id);
+  }
 
   async function useRod(rod) {
     let tpl = null;
@@ -510,7 +565,7 @@
     }
     const r = await pageFetch(url, { method: 'POST', headers: FORM_H, body });
     if (r.json && Number(r.json.error) === 0) {
-      log('[钓鱼] 已切换鱼饵: ' + (itemName(bait) || bait.id));
+      log('[钓鱼] 已切换鱼饵: ' + baitName(bait));
       return true;
     }
     if (r.json) log('[钓鱼] 切换鱼饵失败: ' + JSON.stringify(r.json), 'warn');
@@ -551,6 +606,14 @@
 
   /* 在首页数据中找商城/兑换商品列表里的指定商品（如“好运鱼钩”，1 个 = 100 中级鱼饵） */
   function findShopItem(data, nameRe) {
+    // 优先使用商城里采集到的商品编码（PROP_/FREE_PROP_/YC_ 等）
+    try {
+      const saved = GM_getValue(K.SHOP_ITEMS, null);
+      if (Array.isArray(saved)) {
+        const hit = saved.find((x) => x && nameRe.test(String(x.text || '')));
+        if (hit && hit.code) return { value: hit.code, name: hit.text };
+      }
+    } catch (e) {}
     if (!data) return null;
     const keys = ['shopList', 'shopGoods', 'convertList', 'exchangeList', 'goodsList', 'goods', 'mallList', 'exchangeGoods', 'shopItems'];
     for (const k of keys) {
@@ -581,21 +644,28 @@
       log('[钓鱼] 首页数据结构（字段: ' + keys + '）', 'warn');
       const baits = getBaits(data);
       if (Array.isArray(baits) && baits.length) {
-        const desc = baits.map((b) => itemName(b) + '×' + baitStock(b) + (b && b.inUse ? '(使用中)' : '')).join('，');
+        const desc = baits.map((b) => baitName(b) + '×' + baitStockInfo(b).value + (b && b.inUse ? '(使用中)' : '')).join('，');
         log('[钓鱼] 鱼饵/渔具清单: ' + desc, 'warn');
+        // 输出前 3 条原始结构，便于确认库存字段名
+        try {
+          log('[钓鱼] 鱼饵条目原始结构: ' + JSON.stringify(baits.slice(0, 3)).slice(0, 600), 'warn');
+        } catch (e) {}
       } else {
         log('[钓鱼] 未在常见字段中找到鱼饵列表（baits/gears 等）', 'warn');
       }
     } catch (e) {}
   }
 
-  function baitStock(b) {
-    for (const k of ['num', 'count', 'remain', 'stock', 'left', 'amount']) {
-      const v = Number(b && b[k]);
-      if (Number.isFinite(v)) return v;
+  /* 库存解析：返回 {value, known}。known=false 表示该字段不存在（不能盲目判定为 0） */
+  function baitStockInfo(b) {
+    for (const k of ['num', 'count', 'remain', 'stock', 'left', 'amount', 'baitNum', 'remainNum', 'total', 'quantity']) {
+      if (!b || b[k] === undefined || b[k] === null || b[k] === '') continue;
+      const v = Number(b[k]);
+      if (Number.isFinite(v)) return { value: v, known: true };
     }
-    return 0;
+    return { value: 0, known: false };
   }
+  function baitStock(b) { return baitStockInfo(b).value; }
 
   async function ensureBait(data) {
     const baits = getBaits(data);
@@ -608,7 +678,7 @@
     const now = Date.now();
     if (now - state.baitLastTry < 30000) return null;
     state.baitLastTry = now;
-    log('[钓鱼] 当前无使用中的鱼饵，尝试自动选择: ' + (itemName(want) || want.id));
+    log('[钓鱼] 当前无使用中的鱼饵，尝试自动选择: ' + baitName(want));
     const ok = await useBait(want);
     if (!ok) {
       if (!state.baitWarned) {
@@ -623,7 +693,7 @@
     const d2 = r2.json && Number(r2.json.error) === 0 ? r2.json.data : null;
     const baits2 = getBaits(d2);
     const nowInUse = baits2 && baits2.find((b) => b && b.inUse);
-    if (nowInUse) { state.baitWarned = false; log('[钓鱼] 鱼饵已切换: ' + (itemName(nowInUse) || nowInUse.id), 'success'); }
+    if (nowInUse) { state.baitWarned = false; log('[钓鱼] 鱼饵已切换: ' + baitName(nowInUse), 'success'); }
     return nowInUse;
   }
 
@@ -681,25 +751,34 @@
     return { ok: false, fins: false, msg: '未找到商品', unknown: true };
   }
 
-  async function ensureMidBait(data, manual) {
+  async function ensureMidBait(data, manual, demand) {
     const baits = getBaits(data);
     if (!baits || !baits.length) {
       log('[鱼饵购买] 首页数据中未找到鱼饵/渔具列表（数据结构见上方日志）', 'warn');
       return;
     }
-    const mid = baits.find((b) => /中级/.test(String(itemName(b))));
+    const wantId = Number(state.settings.fishing.midBaitId) || 2;
+    const mid = baits.find((b) => /中级/.test(String(baitName(b))) || Number(b && b.id) === wantId);
     if (!mid) {
-      log('[鱼饵购买] 鱼饵列表中没有“中级鱼饵”（清单见上方日志）', 'warn');
+      log('[鱼饵购买] 鱼饵列表中没有“中级鱼饵”（清单见上方日志；可在设置里改 midBaitId=' + wantId + '）', 'warn');
       state.buyStopped = true;
       return;
     }
-    const stock = baitStock(mid);
-    if (stock > 0) {
+    const stockInfo = baitStockInfo(mid);
+    if (stockInfo.known && stockInfo.value > 0) {
       if (!mid.inUse) await useBait(mid); // 有库存且未使用 → 切换使用
       return;
     }
-    // 库存为 0 → 购买好运鱼钩（1 个 = 100 中级鱼饵）
-    if (!manual) {
+    if (!stockInfo.known && !demand && !manual) {
+      // 库存字段未知：不盲目购买（避免误烧鱼翅），等抛竿返回 1005003 再触发购买
+      if (!state.buyWarnedOnce) {
+        state.buyWarnedOnce = true;
+        log('[鱼饵购买] 库存字段未知，暂不预购；抛竿若返回“鱼饵不足”会自动触发购买', 'warn');
+      }
+      return;
+    }
+    // 库存为 0（或未知但确认不足）→ 购买好运鱼钩（1 个 = 100 中级鱼饵）
+    if (!manual && !demand) {
       const cap = Math.max(0, Number(state.settings.fishing.buyDailyCap) || 0);
       if (cap > 0 && state.buyToday >= cap) {
         state.buyStopped = true;
@@ -707,7 +786,7 @@
         return;
       }
     }
-    log('[鱼饵购买] 中级鱼饵库存为 0，尝试购买好运鱼钩');
+    log('[鱼饵购买] 中级鱼饵库存不足，尝试购买好运鱼钩');
     const res = await buyBait(mid, data, manual);
     if (res.ok) {
       await sleep(1500);
@@ -774,10 +853,19 @@
       const f = (j.data && j.data.fishing) || {};
       state.fishingNow.end = Number(f.fishEtMs) || (Date.now() + 60 * 1000);
       stats.fish.casts += 1; saveStats(stats); updateButtons();
-      log('[钓鱼] 已抛竿（鱼饵: ' + (itemName(bait) || bait.id) + '），预计 ' + new Date(state.fishingNow.end).toLocaleTimeString('zh-CN', { hour12: false }) + ' 收杆');
+      log('[钓鱼] 已抛竿（鱼饵: ' + baitName(bait) + '），预计 ' + new Date(state.fishingNow.end).toLocaleTimeString('zh-CN', { hour12: false }) + ' 收杆');
       return;
     }
-    if (Number(j.error) === 1005003) { log('[钓鱼] 鱼饵不足，已停止自动钓鱼', 'error'); stopFishing(); return; }
+    if (Number(j.error) === 1005003) {
+      if (state.settings.fishing.autoBuyBait && !state.buyStopped) {
+        log('[钓鱼] 鱼饵不足(1005003)，触发自动购买，购买后下一轮重新抛竿', 'warn');
+        try { await ensureMidBait(data, false, true); } catch (e) {
+          log('[鱼饵购买] 触发购买异常: ' + (e && e.message), 'error');
+        }
+        return;
+      }
+      log('[钓鱼] 鱼饵不足，已停止自动钓鱼', 'error'); stopFishing(); return;
+    }
     if (Number(j.error) === 1001007) { log('[钓鱼] 操作失败(1001007)，尝试收杆复位'); await reelIn(); return; }
     if (Number(j.error) === 1002) { log('[钓鱼] 接口返回未登录，请先登录斗鱼账号', 'error'); return; }
     log('[钓鱼] 抛竿失败: error=' + j.error + ' msg=' + j.msg, 'warn');
@@ -1795,9 +1883,11 @@
       initWorkerSafety();
       return;
     }
-    // 钓鱼页：只保留抓包学习能力（不显示面板、不自动钓鱼），所有操作都在直播间窗口完成
+    // 钓鱼页：只保留抓包学习与商城商品采集（不显示面板、不自动钓鱼），所有操作都在直播间窗口完成
     if (isFishPage()) {
       installCaptureHook();
+      scrapeShopItems();
+      setInterval(scrapeShopItems, 3000);
       return;
     }
     // 仅在直播间顶层页面运行；其他页面（个人中心等）不初始化
