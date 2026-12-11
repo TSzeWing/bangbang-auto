@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         bangbang-auto
 // @namespace    local.bangbang.auto
-// @version      0.4.0
+// @version      0.4.1
 // @description  1) 斗鱼粉丝钓鱼：直播间窗口自动抛竿/收杆（收杆失败自动重试），自动选择鱼竿/鱼饵，可选自动购买中级鱼饵（鱼翅不足自动停止），可选自动领取本房图鉴/我的图鉴奖励（陪伴印章）；2) 全民星推荐：自动寻找有金币的直播间，跳转挂机（仅工作页自动暂停视频，不影响你正在看的直播间）并按服务端时机自适应领取红包，领完自动关闭直播间。保守节奏防封：单工作页、请求间隔≥10秒、随机抖动、可单次领取。
 // @author       local
 // @license      MIT
@@ -201,6 +201,19 @@
    * 抓包学习模式（用于学习鱼竿/鱼饵切换接口）
    * ======================================================================== */
   let captureInstalled = false;
+  /* 请求体序列化：兼容 FormData / URLSearchParams / 对象 / 字符串 */
+  function bodyToString(b) {
+    if (typeof b === 'string') return b;
+    if (b == null) return '';
+    try {
+      if (typeof b.entries === 'function') {
+        const parts = [];
+        b.forEach((v, k) => { parts.push(k + '=' + v); });
+        return parts.join('&');
+      }
+    } catch (e) {}
+    try { return JSON.stringify(b); } catch (e) { return ''; }
+  }
   function recordCapture(entry) {
     if (!state.settings.capture) return;
     let list = [];
@@ -241,6 +254,42 @@
     learn(K.LEARN_GUIDE, guide, '图鉴领取');
     learn(K.LEARN_BUY, buy, '鱼饵购买');
   }
+
+  /* 查看已学习的接口模板与抓包记录（用于排查“有没有抓到”） */
+  function showLearnedStatus() {
+    const names = {};
+    names[K.LEARN_ROD] = '鱼竿切换';
+    names[K.LEARN_BAIT] = '鱼饵切换';
+    names[K.LEARN_GUIDE] = '图鉴领取';
+    names[K.LEARN_BUY] = '鱼饵购买';
+    for (const key of [K.LEARN_ROD, K.LEARN_BAIT, K.LEARN_GUIDE, K.LEARN_BUY]) {
+      let tpl = null;
+      try { tpl = GM_getValue(key, null); } catch (e) {}
+      if (tpl && tpl.url) {
+        log('[抓包] 已学习·' + names[key] + '：' + tpl.method + ' ' + tpl.url + '  参数: ' + (tpl.body || ''));
+      } else {
+        log('[抓包] 未学习·' + names[key], 'warn');
+      }
+    }
+  }
+  function viewCaptures() {
+    showLearnedStatus();
+    let list = [];
+    try { list = GM_getValue(K.CAPTURE, []); } catch (e) {}
+    if (!Array.isArray(list) || !list.length) {
+      log('[抓包] 抓包记录为空。请先在设置开启「抓包学习模式」，再到钓鱼/图鉴/商城页面手动操作一次', 'warn');
+      return;
+    }
+    log('[抓包] 共 ' + list.length + ' 条记录，最近 20 条如下：');
+    for (const c of list.slice(-20)) {
+      const t = new Date(c.ts).toLocaleTimeString('zh-CN', { hour12: false });
+      log('[抓包] ' + t + ' ' + c.method + ' ' + c.url + (c.body ? '  参数: ' + String(c.body).slice(0, 200) : ''));
+    }
+  }
+  function clearCaptures() {
+    try { GM_setValue(K.CAPTURE, []); } catch (e) {}
+    log('[抓包] 抓包记录已清空（已学习的接口模板保留）');
+  }
   function installCaptureHook() {
     if (captureInstalled) return;
     captureInstalled = true;
@@ -251,7 +300,7 @@
         try {
           const url = typeof input === 'string' ? input : (input && input.url) || '';
           if (/actfans|anchorstardiscover|wgapi/.test(url)) {
-            recordCapture({ ts: Date.now(), method: (init && init.method) || 'GET', url: String(url), body: init && init.body ? String(init.body) : '' });
+            recordCapture({ ts: Date.now(), method: (init && init.method) || 'GET', url: String(url), body: bodyToString(init && init.body) });
           }
         } catch (e) {}
         return origFetch.apply(this, arguments);
@@ -269,7 +318,7 @@
         XHR.prototype.send = function (b) {
           try {
             if (this.__dafU && /actfans|anchorstardiscover|wgapi/.test(String(this.__dafU))) {
-              recordCapture({ ts: Date.now(), method: this.__dafM || 'GET', url: String(this.__dafU), body: b ? String(b) : '' });
+              recordCapture({ ts: Date.now(), method: this.__dafM || 'GET', url: String(this.__dafU), body: bodyToString(b) });
             }
           } catch (e) {}
           return origSend.apply(this, arguments);
@@ -319,6 +368,7 @@
     buyToday: 0,
     buyWarnedOnce: false,
     homeLogged: false,
+    guideLogged: false,
   };
 
   /* 今日已购买鱼饵次数（按天持久化） */
@@ -824,6 +874,12 @@
       }
       const list = Array.isArray(d.accList) ? d.accList : (Array.isArray(d.list) ? d.list : []);
       if (!list.length) continue;
+      if (!state.guideLogged) {
+        state.guideLogged = true;
+        try {
+          log('[图鉴] ' + combo.label + ' 共 ' + list.length + ' 条，条目示例: ' + JSON.stringify(list[0]).slice(0, 400), 'warn');
+        } catch (e) {}
+      }
       for (const it of list) {
         if (claimed >= GUIDE_MAX_PER_RUN || !state.fishingRunning) break;
         if (!isGuideClaimable(it)) continue;
@@ -998,8 +1054,13 @@
   }
 
   async function doSnatch(bag) {
+    // room/list 返回的红包条目本身不含 rid（rid 在响应外层 data.rid），此处必须有防御性兜底
+    const rrid = String(bag && (bag.rid != null ? bag.rid : (bag.roomId != null ? bag.roomId : '')) || '');
+    if (!rrid || rrid === 'undefined' || !/^\d+$/.test(rrid)) {
+      throw new Error('红包缺少有效房间号 rid（rid=' + rrid + '），已跳过本次领取');
+    }
     const { cfg, token } = await getCsrf();
-    const body = new URLSearchParams({ code: String(bag.code), id: String(bag.id), rid: String(bag.rid), [cfg.fieldName]: token });
+    const body = new URLSearchParams({ code: String(bag.code), id: String(bag.id), rid: rrid, [cfg.fieldName]: token });
     return pageFetch(CFG.SNATCH, { method: 'POST', headers: FORM_H, body: body.toString() });
   }
 
@@ -1036,7 +1097,8 @@
           .filter((b) => !state.starDoneBags.has(crid + ':' + b.id));
         for (const b of bags) {
           const s = summarizePrizes(b.prizeList);
-          ranked.push({ rid: crid, anchor: d.anchorName || ('房间' + crid), bag: b, coins: s.coins, starlight: s.starlight, total: s.total, waitSec: Number(b.waitSec) || 90 });
+          // 关键：把房间号补进红包对象（room/list 的条目本身不带 rid，领取接口必须传）
+          ranked.push({ rid: crid, anchor: d.anchorName || ('房间' + crid), bag: Object.assign({}, b, { rid: crid }), coins: s.coins, starlight: s.starlight, total: s.total, waitSec: Number(b.waitSec) || 90 });
         }
       } catch (e) { /* 单个候选查询失败不影响整体 */ }
       await sleep(200);
@@ -1433,6 +1495,9 @@
       '<div class="daf-view" data-view="set" style="display:none">' +
         '<div class="daf-row"><label>抓包学习模式</label><input type="checkbox" id="dafCapture">' +
           '<span class="daf-hint">开启后手动切换鱼竿/鱼饵、领取图鉴、购买鱼饵各一次，脚本自动记住接口参数</span></div>' +
+        '<div class="daf-row"><label>抓包记录</label><button id="dafCaptureView" class="daf-btn ghost">查看抓包记录</button>' +
+          '<button id="dafCaptureClear" class="daf-btn ghost">清空</button>' +
+          '<span class="daf-hint">查看手动操作是否被记录、以及已学习到的接口模板</span></div>' +
         '<div class="daf-row"><label>直播间自动钓鱼</label><input type="checkbox" id="dafAutoRoomFish">' +
           '<span class="daf-hint">进入直播间即自动钓鱼（面板只在直播间显示）</span></div>' +
         '<div class="daf-row"><label>图鉴自动领取</label><input type="checkbox" id="dafGuideAuto">' +
@@ -1483,6 +1548,8 @@
     panel.querySelector('#dafStarOnceBtn').addEventListener('click', startStarOnce);
     panel.querySelector('#dafSelftest').addEventListener('click', runSelfTest);
     panel.querySelector('#dafSave').addEventListener('click', saveSettingsFromUI);
+    panel.querySelector('#dafCaptureView').addEventListener('click', viewCaptures);
+    panel.querySelector('#dafCaptureClear').addEventListener('click', clearCaptures);
     panel.querySelector('#dafFishMode').addEventListener('change', () => { state.settings.fishing.mode = panel.querySelector('#dafFishMode').value; saveSettings(state.settings); });
     panel.querySelector('#dafRodPref').addEventListener('change', () => { state.settings.fishing.rodPref = panel.querySelector('#dafRodPref').value; saveSettings(state.settings); });
     panel.querySelector('#dafBaitPref').addEventListener('change', () => { state.settings.fishing.baitPref = panel.querySelector('#dafBaitPref').value; saveSettings(state.settings); });
