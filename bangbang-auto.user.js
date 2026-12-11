@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         bangbang-auto
 // @namespace    local.bangbang.auto
-// @version      0.3.0
+// @version      0.4.0
 // @description  1) 斗鱼粉丝钓鱼：直播间窗口自动抛竿/收杆（收杆失败自动重试），自动选择鱼竿/鱼饵，可选自动购买中级鱼饵（鱼翅不足自动停止），可选自动领取本房图鉴/我的图鉴奖励（陪伴印章）；2) 全民星推荐：自动寻找有金币的直播间，跳转挂机（仅工作页自动暂停视频，不影响你正在看的直播间）并按服务端时机自适应领取红包，领完自动关闭直播间。保守节奏防封：单工作页、请求间隔≥10秒、随机抖动、可单次领取。
 // @author       local
 // @license      MIT
@@ -50,6 +50,9 @@
     CSRF_CFG: 'daf_csrf_cfg',
     CLOSE_SIG: 'daf_close_signal',
     BUY_CNT:  'daf_buy_count',
+    CLAIM_CMD: 'daf_claim_cmd',
+    CLAIM_RES: 'daf_claim_res',
+    PANEL_POS: 'daf_panel_pos',
   };
   const DEF_SETTINGS = {
     fishing: { autoStart: true, autoStartOnRoom: true, mode: 'all', pollMs: 1500, rodPref: 'best', baitPref: 'best',
@@ -58,7 +61,7 @@
     star: { autoStart: false, probeLimit: 12, maxAttempts: 5, prewarmMs: 4000,
             idlePollMs: 45000, dailyAction: 'wait', notifyOnClaim: false,
             bagsPerRun: 0, dailyBagCap: 0, jitter: true,
-            roomGapMin: 3000, roomGapMax: 8000, adaptivePollMs: 25000 },
+            roomGapMin: 3000, roomGapMax: 8000, adaptivePollMs: 15000 },
     capture: false,
     panelOpen: true,
   };
@@ -315,6 +318,7 @@
     buyStopped: false,
     buyToday: 0,
     buyWarnedOnce: false,
+    homeLogged: false,
   };
 
   /* 今日已购买鱼饵次数（按天持久化） */
@@ -475,7 +479,53 @@
   }
 
   function getBaits(data) {
-    return data && (Array.isArray(data.baits) ? data.baits : (Array.isArray(data.baitList) ? data.baitList : null));
+    if (!data) return null;
+    // 鱼饵可能位于 baits/baitList，也可能在“渔具”字段下（gears/tackle 等）
+    const keys = ['baits', 'baitList', 'gears', 'gearList', 'tackle', 'fishGear', 'fishGearList'];
+    for (const k of keys) {
+      if (Array.isArray(data[k]) && data[k].length) return data[k];
+    }
+    return Array.isArray(data.baits) ? data.baits : null;
+  }
+
+  /* 在首页数据中找商城/兑换商品列表里的指定商品（如“好运鱼钩”，1 个 = 100 中级鱼饵） */
+  function findShopItem(data, nameRe) {
+    if (!data) return null;
+    const keys = ['shopList', 'shopGoods', 'convertList', 'exchangeList', 'goodsList', 'goods', 'mallList', 'exchangeGoods', 'shopItems'];
+    for (const k of keys) {
+      if (!Array.isArray(data[k])) continue;
+      const it = data[k].find((x) => x && nameRe.test(String(x.name || x.title || x.text || '')));
+      if (it) return it;
+    }
+    // 也检查嵌套在 shop/convert 对象里的列表
+    for (const k of ['shop', 'convert', 'exchange', 'mall']) {
+      const sub = data[k];
+      if (!sub || typeof sub !== 'object') continue;
+      for (const k2 of ['list', 'items', 'goods', 'goodsList']) {
+        const arr = sub[k2];
+        if (!Array.isArray(arr)) continue;
+        const it = arr.find((x) => x && nameRe.test(String(x.name || x.title || x.text || '')));
+        if (it) return it;
+      }
+    }
+    return null;
+  }
+
+  /* 首页数据结构自发现：启动后记录一次数据字段与鱼饵清单，便于排查适配问题 */
+  function logHomePageShape(data) {
+    if (state.homeLogged) return;
+    state.homeLogged = true;
+    try {
+      const keys = Object.keys(data || {}).join(', ');
+      log('[钓鱼] 首页数据结构（字段: ' + keys + '）', 'warn');
+      const baits = getBaits(data);
+      if (Array.isArray(baits) && baits.length) {
+        const desc = baits.map((b) => itemName(b) + '×' + baitStock(b) + (b && b.inUse ? '(使用中)' : '')).join('，');
+        log('[钓鱼] 鱼饵/渔具清单: ' + desc, 'warn');
+      } else {
+        log('[钓鱼] 未在常见字段中找到鱼饵列表（baits/gears 等）', 'warn');
+      }
+    } catch (e) {}
   }
 
   function baitStock(b) {
@@ -519,38 +569,66 @@
   /* ==========================================================================
    * 自动购买中级鱼饵（鱼翅不足时自动停止；购买接口参数由抓包学习）
    * ======================================================================== */
-  async function buyBait(mid) {
-    const rid = getRoomId();
-    const code = mid.code || mid.index || mid.id;
-    let tpl = null;
-    try { tpl = GM_getValue(K.LEARN_BUY, null); } catch (e) {}
-    if (!tpl || !tpl.body) {
-      if (!state.buyWarnedOnce) {
-        state.buyWarnedOnce = true;
-        log('[鱼饵购买] 尚未学习购买接口参数：请在钓鱼/商城页面开启「抓包学习」后手动购买一次中级鱼饵，脚本自动记住并重放。本次跳过购买', 'warn');
-      }
-      return { ok: false, fins: false, unknown: true };
-    }
-    const body = buildReplayBody(tpl, rid, code);
-    const r = await pageFetch(tpl.url, { method: 'POST', headers: FORM_H, body });
+  /* 统一处理购买响应 */
+  function handleBuyResponse(r) {
     const j = r.json;
     if (j && Number(j.error) === 0) {
       state.buyToday += 1; saveBuyCount();
-      log('[鱼饵购买] ✅ 中级鱼饵购买成功（今日第 ' + state.buyToday + ' 次）', 'success');
+      log('[鱼饵购买] ✅ 购买成功（好运鱼钩×1 = 中级鱼饵×100，今日第 ' + state.buyToday + ' 次）', 'success');
       return { ok: true };
     }
     const msg = String((j && j.msg) || '');
-    if (/鱼翅|余额|不足|不够|支付|上限|次数/.test(msg)) return { ok: false, fins: true, msg };
+    if (/鱼翅|余额|不足|不够|支付|上限|次数|失败/.test(msg)) return { ok: false, fins: true, msg };
     log('[鱼饵购买] 购买失败: ' + (j ? JSON.stringify(j) : r.error || '无响应'), 'warn');
     return { ok: false, fins: false, msg };
   }
 
-  async function ensureMidBait(data) {
+  async function buyBait(mid, data, manual) {
+    const rid = getRoomId();
+    let tpl = null;
+    try { tpl = GM_getValue(K.LEARN_BUY, null); } catch (e) {}
+    // 1) 抓包学习到的模板优先
+    if (tpl && tpl.body) {
+      const code = mid.code || mid.index || mid.id;
+      const body = buildReplayBody(tpl, rid, code);
+      const r = await pageFetch(tpl.url, { method: 'POST', headers: FORM_H, body });
+      return handleBuyResponse(r);
+    }
+    // 2) 未学习：自动从首页数据里找“好运鱼钩”商品代码，走通用商城接口 convert/convertOpt
+    const hook = findShopItem(data, /好运鱼钩/);
+    if (hook) {
+      const code = hook.value || hook.index || hook.code || hook.id;
+      if (!code) {
+        log('[鱼饵购买] 找到“好运鱼钩”但无商品代码，无法购买（可开抓包学习手动买一次）', 'warn');
+        return { ok: false, fins: false, msg: '无商品代码' };
+      }
+      log('[鱼饵购买] 找到商品“好运鱼钩”（代码: ' + code + '），尝试购买');
+      const body = new URLSearchParams({ ctn: getCcnSync(), rid: rid, index: String(code) }).toString();
+      const r = await pageFetch(CFG.CONVERTOPT, { method: 'POST', headers: FORM_H, body });
+      return handleBuyResponse(r);
+    }
+    // 3) 都拿不到：手动点击时打开商城页面引导
+    if (manual) {
+      log('[鱼饵购买] 未在首页数据中找到“好运鱼钩”商品。已尝试打开商城页面，请开启「抓包学习」后手动购买一次，脚本将记住参数', 'warn');
+      try { window.open('https://www.douyu.com/pages/fish-act/shop?rid=' + rid, '_blank'); } catch (e) {}
+    } else {
+      if (!state.buyWarnedOnce) {
+        state.buyWarnedOnce = true;
+        log('[鱼饵购买] 未在首页数据中找到“好运鱼钩”。请到商城手动购买一次（开启抓包学习），脚本将自动记住参数', 'warn');
+      }
+    }
+    return { ok: false, fins: false, msg: '未找到商品', unknown: true };
+  }
+
+  async function ensureMidBait(data, manual) {
     const baits = getBaits(data);
-    if (!baits || !baits.length) return;
+    if (!baits || !baits.length) {
+      log('[鱼饵购买] 首页数据中未找到鱼饵/渔具列表（数据结构见上方日志）', 'warn');
+      return;
+    }
     const mid = baits.find((b) => /中级/.test(String(itemName(b))));
     if (!mid) {
-      log('[鱼饵购买] 鱼饵列表中没有“中级鱼饵”，自动购买功能已停止', 'warn');
+      log('[鱼饵购买] 鱼饵列表中没有“中级鱼饵”（清单见上方日志）', 'warn');
       state.buyStopped = true;
       return;
     }
@@ -559,24 +637,45 @@
       if (!mid.inUse) await useBait(mid); // 有库存且未使用 → 切换使用
       return;
     }
-    // 库存为 0 → 购买
-    const cap = Math.max(0, Number(state.settings.fishing.buyDailyCap) || 0);
-    if (cap > 0 && state.buyToday >= cap) {
-      state.buyStopped = true;
-      log('[鱼饵购买] 今日已购买 ' + state.buyToday + ' 次，达到上限（' + cap + '），自动购买已停止', 'warn');
-      return;
+    // 库存为 0 → 购买好运鱼钩（1 个 = 100 中级鱼饵）
+    if (!manual) {
+      const cap = Math.max(0, Number(state.settings.fishing.buyDailyCap) || 0);
+      if (cap > 0 && state.buyToday >= cap) {
+        state.buyStopped = true;
+        log('[鱼饵购买] 今日已购买 ' + state.buyToday + ' 次，达到上限（' + cap + '），自动购买已停止', 'warn');
+        return;
+      }
     }
-    log('[鱼饵购买] 中级鱼饵库存为 0，尝试自动购买');
-    const res = await buyBait(mid);
+    log('[鱼饵购买] 中级鱼饵库存为 0，尝试购买好运鱼钩');
+    const res = await buyBait(mid, data, manual);
     if (res.ok) {
       await sleep(1500);
       await useBait(mid);
     } else if (res.fins) {
       state.buyStopped = true;
-      log('[鱼饵购买] 鱼翅不足或达到购买限制（' + (res.msg || '未知') + '），自动购买已停止；将使用现有鱼饵继续钓鱼', 'warn');
+      log('[鱼饵购买] 鱼翅不足或达到限制（' + (res.msg || '未知') + '），自动购买已停止；将使用现有鱼饵继续钓鱼', 'warn');
     } else if (res.unknown) {
       state.buyStopped = true;
     }
+  }
+
+  /* 手动按钮：立即购买中级鱼饵 */
+  async function manualBuyBait() {
+    const rid = getRoomId();
+    if (!rid) { log('[鱼饵购买] 未识别到房间号（rid）', 'warn'); return; }
+    log('[鱼饵购买] 手动检查并购买中级鱼饵…');
+    const r = await pageFetch(CFG.HOMEPAGE + '?rid=' + rid + '&opt=1');
+    const d = r.json && Number(r.json.error) === 0 ? r.json.data : null;
+    if (!d) { log('[鱼饵购买] 获取钓鱼首页失败: ' + (r.json ? (r.json.msg || r.json.error) : '无响应'), 'error'); return; }
+    logHomePageShape(d);
+    state.buyStopped = false; // 手动按钮重置“已停止”状态
+    await ensureMidBait(d, true);
+  }
+
+  /* 手动按钮：立即检查图鉴并领取 */
+  async function manualGuideCheck() {
+    log('[图鉴] 手动检查图鉴奖励…');
+    await guideCheck();
   }
 
   async function ensureRod(data) {
@@ -596,7 +695,8 @@
   }
 
   async function castFish(data) {
-    // 自动购买中级鱼饵（开启时）：库存不足先买再切换使用
+    logHomePageShape(data);
+    // 自动购买中级鱼饵（开启时）：库存不足先买好运鱼钩再切换使用
     if (state.settings.fishing.autoBuyBait && !state.buyStopped) {
       try { await ensureMidBait(data); } catch (e) {
         log('[鱼饵购买] 购买流程异常: ' + (e && e.message), 'error');
@@ -859,9 +959,42 @@
     try {
       if (state.workerRid) GM_setValue(K.CLOSE_SIG, { rid: state.workerRid, ts: Date.now() });
     } catch (e) {}
+    try { GM_setValue(K.CLAIM_CMD, null); } catch (e) {}
     try { if (state.workerWin) state.workerWin.close(); } catch (e) {}
     state.workerWin = null;
     state.workerRid = null;
+  }
+
+  /* 读取工作页的领取结果（双通道：控制页 + 工作页同时尝试，谁先成功算谁） */
+  async function readWorkerResult(cand) {
+    try {
+      const res = GM_getValue(K.CLAIM_RES, null);
+      if (res && String(res.rid) === String(cand.rid) && String(res.id) === String(cand.bag.id)) {
+        try { GM_setValue(K.CLAIM_RES, null); } catch (e) {}
+        return res;
+      }
+    } catch (e) {}
+    return null;
+  }
+  async function checkWorkerResult(cand) {
+    const wr = await readWorkerResult(cand);
+    if (!wr) return null;
+    if (wr.result === 'success') {
+      recordStarSuccess(cand, wr.prizes || [], '工作页领取');
+      return 'success';
+    }
+    if (wr.result === '12001') {
+      log('[星推荐] 房间 ' + cand.rid + ' 红包已派完（工作页确认 12001）');
+      markBagDone(cand.rid, cand.bag.id);
+      closeWorker();
+      return 'exhausted';
+    }
+    if (wr.result === 'limit') {
+      log('[星推荐] 已达每日领取上限（工作页确认）');
+      closeWorker();
+      return 'limit';
+    }
+    return null;
   }
 
   async function doSnatch(bag) {
@@ -928,6 +1061,20 @@
     return Math.round(ms * k);
   }
 
+  /* 记录一次成功领取（控制页或工作页通道共用） */
+  function recordStarSuccess(cand, prizes, source) {
+    const s = summarizePrizes(prizes);
+    stats.star.bags += 1;
+    stats.star.coins += s.coins;
+    stats.star.starlight += s.starlight;
+    state.starSessionBags += 1;
+    saveStats(stats); updateButtons();
+    log('[星推荐] ✅ 房间 ' + cand.rid + ' 领取成功' + (source ? '（' + source + '）' : '') +
+        '：金币 ' + s.coins + '，星光棒 ' + s.starlight + (s.total === 0 ? '（空包）' : ''), 'success');
+    markBagDone(cand.rid, cand.bag.id);
+    closeWorker();
+  }
+
   /* 处理一次 snatch 响应：返回 {kind}。kind: success/notready/exhausted/limit/auth/unknown */
   function handleSnatchResult(resp, cand, firstAttempt) {
     const j = resp.json;
@@ -935,15 +1082,7 @@
     const msg = j ? String(j.msg || '') : (resp.error || '网络错误');
     if (err === 0) {
       const prizes = (j.data && Array.isArray(j.data.prizeList)) ? j.data.prizeList : [];
-      const s = summarizePrizes(prizes);
-      stats.star.bags += 1;
-      stats.star.coins += s.coins;
-      stats.star.starlight += s.starlight;
-      state.starSessionBags += 1;
-      saveStats(stats); updateButtons();
-      log('[星推荐] ✅ 房间 ' + cand.rid + ' 领取成功：金币 ' + s.coins + '，星光棒 ' + s.starlight + (s.total === 0 ? '（空包）' : ''), 'success');
-      markBagDone(cand.rid, cand.bag.id);
-      closeWorker();
+      recordStarSuccess(cand, prizes, '控制页领取');
       return { kind: 'success' };
     }
     if (err === 12006) return { kind: 'notready' };
@@ -985,6 +1124,10 @@
     const opened = openWorker(cand.rid);
     if (!opened) return 'fail';
     const openedAt = Date.now();
+    // 把领取指令下发给工作页，工作页将按自己的时间表同步尝试（双通道提高成功率）
+    try {
+      GM_setValue(K.CLAIM_CMD, { rid: cand.rid, id: cand.bag.id, code: cand.bag.code, waitSec: cand.waitSec, openedAt: openedAt });
+    } catch (e) {}
     await sleep(state.settings.star.prewarmMs || 4000);
 
     // 1) 按 waitSec 时间表做首批尝试（带随机抖动）
@@ -999,6 +1142,8 @@
       const target = Math.max(openedAt + off, lastAt + 10000);
       while (Date.now() < target) {
         if (!state.starRunning) { closeWorker(); return 'stop'; }
+        const wr = await checkWorkerResult(cand);
+        if (wr) return wr;
         await sleep(500);
       }
       lastAt = Date.now();
@@ -1020,11 +1165,13 @@
     // 2) 自适应阶段：倒计时不固定（可能好几分钟）。若前面全是 12006，
     //    周期性先查 room/list 状态再尝试领取，直到成功 / 派完 / 上限 / 超时
     if (notReady >= 1) {
-      log('[星推荐] 房间 ' + cand.rid + ' 倒计时较长，进入自适应等待（每 ' + Math.round((state.settings.star.adaptivePollMs || 25000) / 1000) + ' 秒检查一次，直到可领或结束）');
+      log('[星推荐] 房间 ' + cand.rid + ' 倒计时较长，进入自适应等待（每 ' + Math.round((state.settings.star.adaptivePollMs || 15000) / 1000) + ' 秒检查一次，直到可领或结束）');
       const hardDeadline = openedAt + Math.max(cand.waitSec * 1000 + 10 * 60 * 1000, 40 * 60 * 1000);
       while (state.starRunning && Date.now() < hardDeadline) {
-        await sleep(state.settings.star.adaptivePollMs || 25000);
+        await sleep(state.settings.star.adaptivePollMs || 15000);
         if (!state.starRunning) { closeWorker(); return 'stop'; }
+        const wr = await checkWorkerResult(cand);
+        if (wr) return wr;
         const st = await queryBagStatus(cand);
         if (st === 3) {
           log('[星推荐] 房间 ' + cand.rid + ' 红包已结束（room/list 确认）');
@@ -1201,6 +1348,48 @@
   }
 
   let panel = null;
+  /* 面板拖动：按住标题栏拖动，位置保存到本地，下次打开恢复 */
+  function makePanelDraggable() {
+    if (!panel) return;
+    const head = panel.querySelector('.daf-head');
+    if (!head || typeof head.addEventListener !== 'function') return;
+    head.style.cursor = 'move';
+    try {
+      const pos = GM_getValue(K.PANEL_POS, null);
+      if (pos && pos.left) {
+        panel.style.right = 'auto';
+        panel.style.bottom = 'auto';
+        panel.style.left = pos.left;
+        panel.style.top = pos.top;
+      }
+    } catch (e) {}
+    let drag = null;
+    head.addEventListener('mousedown', (e) => {
+      if (e.button !== 0) return;
+      const rect = panel.getBoundingClientRect();
+      drag = { dx: e.clientX - rect.left, dy: e.clientY - rect.top };
+      try { e.preventDefault(); } catch (err) {}
+    });
+    const onMove = (e) => {
+      if (!drag) return;
+      const x = Math.min(Math.max(0, e.clientX - drag.dx), Math.max(60, window.innerWidth - 100));
+      const y = Math.min(Math.max(0, e.clientY - drag.dy), Math.max(40, window.innerHeight - 60));
+      panel.style.right = 'auto';
+      panel.style.bottom = 'auto';
+      panel.style.left = x + 'px';
+      panel.style.top = y + 'px';
+    };
+    const onUp = () => {
+      if (!drag) return;
+      drag = null;
+      try { GM_setValue(K.PANEL_POS, { left: panel.style.left, top: panel.style.top }); } catch (e) {}
+    };
+    if (document.addEventListener) {
+      document.addEventListener('mousemove', onMove);
+      document.addEventListener('mouseup', onUp);
+    }
+  }
+
   function buildPanel() {
     if (panel) { document.body.appendChild(panel); return; }
     panel = el('div', 'daf-panel');
@@ -1217,6 +1406,10 @@
       '<div class="daf-view" data-view="fish">' +
         '<p class="daf-tip">直接在当前直播间窗口自动钓鱼（无需另开钓鱼页）：自动抛竿、到点收杆，并自动选择鱼竿/鱼饵。首次使用请到钓鱼页手动设置一次鱼饵/鱼竿（建议开启抓包学习）。</p>' +
         '<div class="daf-row"><button id="dafFishBtn" class="daf-btn">启动自动钓鱼</button></div>' +
+        '<div class="daf-row"><button id="dafGuideBtn" class="daf-btn ghost">立即检查图鉴并领取</button>' +
+          '<button id="dafBuyBaitBtn" class="daf-btn ghost">立即购买中级鱼饵</button></div>' +
+        '<div class="daf-tip">· 图鉴奖励每 15 分钟自动检查（需在设置开启「图鉴自动领取」）；本按钮立即手动检查。<br>' +
+        '· 买鱼饵按钮会购买「好运鱼钩」（1 个 = 100 中级鱼饵）并自动切换使用，无需先启动钓鱼。</div>' +
         '<div class="daf-row"><label>模式</label><select id="dafFishMode">' +
           '<option value="all">全天自动</option>' +
           '<option value="contest">仅钓鱼大赛时段</option>' +
@@ -1263,6 +1456,7 @@
       '<div class="daf-view" data-view="log" style="display:none"><div class="daf-log" id="dafLog"></div></div>' +
       '</div>';
     document.body.appendChild(panel);
+    makePanelDraggable();
 
     panel.querySelector('.daf-collapse').addEventListener('click', () => {
       const body = panel.querySelector('.daf-body');
@@ -1281,6 +1475,8 @@
     panel.querySelector('#dafFishBtn').addEventListener('click', () => {
       if (state.fishingRunning) stopFishing(); else startFishing();
     });
+    panel.querySelector('#dafGuideBtn').addEventListener('click', manualGuideCheck);
+    panel.querySelector('#dafBuyBaitBtn').addEventListener('click', manualBuyBait);
     panel.querySelector('#dafStarBtn').addEventListener('click', () => {
       if (state.starRunning) stopStar(); else startStar();
     });
@@ -1414,6 +1610,52 @@
     setTimeout(() => { try { clearInterval(pv); } catch (e) {} }, 10 * 60 * 1000);
     pauseAll();
 
+    // 工作页领取通道：执行控制页下发的领取指令（与控制页双通道，谁先成功算谁，提高领取成功率）
+    let workerClaimBusy = false;
+    const claimLoop = async () => {
+      if (workerClaimBusy) return;
+      let cmd = null;
+      try { cmd = GM_getValue(K.CLAIM_CMD, null); } catch (e) {}
+      if (!cmd || String(cmd.rid) !== myRid) return;
+      workerClaimBusy = true;
+      try {
+        // 工作页比控制页稍早尝试（×0.8），最多 3 次、间隔 ≥10 秒
+        const offs = snatchOffsets(Number(cmd.waitSec) || 90).slice(0, 3).map((ms) => Math.round(ms * 0.8));
+        const openedAt = Number(cmd.openedAt) || Date.now();
+        let last = 0;
+        for (const off of offs) {
+          const target = Math.max(openedAt + off, last + 10000);
+          while (Date.now() < target) {
+            let sig = null;
+            try { sig = GM_getValue(K.CLOSE_SIG, null); } catch (e) {}
+            if (sig && String(sig.rid) === myRid) return; // 已被控制页关闭
+            await sleep(1000);
+          }
+          last = Date.now();
+          try {
+            const resp = await doSnatch({ rid: String(cmd.rid), id: cmd.id, code: cmd.code });
+            const j = resp.json;
+            const err = j ? Number(j.error) : -999;
+            if (err === 0) {
+              GM_setValue(K.CLAIM_RES, { rid: String(cmd.rid), id: cmd.id, result: 'success', prizes: (j.data && j.data.prizeList) || [], ts: Date.now() });
+              console.log('[bangbang-auto][工作页] 领取成功，已通知控制页');
+              return;
+            }
+            if (err === 12001 || err === -1) {
+              GM_setValue(K.CLAIM_RES, { rid: String(cmd.rid), id: cmd.id, result: err === 12001 ? '12001' : 'limit', ts: Date.now() });
+              return;
+            }
+            if (err === 12006) continue;
+          } catch (e) {
+            console.log('[bangbang-auto][工作页] 领取请求异常:', e && e.message);
+          }
+        }
+      } finally {
+        workerClaimBusy = false;
+      }
+    };
+    setInterval(claimLoop, 3000);
+
     const tryClose = () => {
       try { window.close(); } catch (e) {}
       // 浏览器可能拒绝 window.close()（扩展打开的后台页），兜底跳空白页释放直播间资源
@@ -1445,6 +1687,8 @@
     try {
       GM_registerMenuCommand('bangbang-auto：打开面板', () => buildPanel());
       GM_registerMenuCommand('bangbang-auto：启动/停止 自动钓鱼', () => { state.fishingRunning ? stopFishing() : startFishing(); buildPanel(); });
+      GM_registerMenuCommand('bangbang-auto：立即检查图鉴并领取', () => manualGuideCheck());
+      GM_registerMenuCommand('bangbang-auto：立即购买中级鱼饵', () => manualBuyBait());
       GM_registerMenuCommand('bangbang-auto：启动/停止 星推荐领取', () => { state.starRunning ? stopStar() : startStar(); buildPanel(); });
       GM_registerMenuCommand('bangbang-auto：星推荐领取一次', () => { if (state.starRunning) stopStar(); else startStarOnce(); buildPanel(); });
       GM_registerMenuCommand('bangbang-auto：验证数据抓取', runSelfTest);
