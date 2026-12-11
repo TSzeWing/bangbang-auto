@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         bangbang-auto
 // @namespace    local.bangbang.auto
-// @version      0.4.3
+// @version      0.4.4
 // @description  1) 斗鱼粉丝钓鱼：直播间窗口自动抛竿/收杆（收杆失败自动重试），自动选择鱼竿/鱼饵，可选自动购买中级鱼饵（鱼翅不足自动停止），可选自动领取本房图鉴/我的图鉴奖励（陪伴印章）；2) 全民星推荐：自动寻找有金币的直播间，跳转挂机（仅工作页自动暂停视频，不影响你正在看的直播间）并按服务端时机自适应领取红包，领完自动关闭直播间。保守节奏防封：单工作页、请求间隔≥10秒、随机抖动、可单次领取。
 // @author       local
 // @license      MIT
@@ -66,6 +66,7 @@
             bagsPerRun: 0, dailyBagCap: 0, jitter: true,
             roomGapMin: 3000, roomGapMax: 8000, adaptivePollMs: 15000 },
     capture: false,
+    captureAll: false,
     panelOpen: true,
   };
 
@@ -218,7 +219,12 @@
     try { return JSON.stringify(b); } catch (e) { return ''; }
   }
   function recordCapture(entry) {
-    if (!state.settings.capture) return;
+    if (!state.settings.capture && !state.settings.captureAll) return;
+    // 全量调试模式：跳过静态资源，其余全部记录（用于寻找未知接口）
+    if (state.settings.captureAll && !state.settings.capture) {
+      const u = String(entry.url || '');
+      if (/\.(png|jpe?g|gif|webp|svg|ico|css|mjs?|woff2?|ttf|mp4|m3u8|ts|flv)(\?|$)/i.test(u)) return;
+    }
     let list = [];
     try { list = GM_getValue(K.CAPTURE, []); } catch (e) {}
     if (!Array.isArray(list)) list = [];
@@ -226,6 +232,12 @@
     if (list.length > 100) list = list.slice(-100);
     try { GM_setValue(K.CAPTURE, list); } catch (e) {}
     classifyCaptures();
+  }
+  function shouldCapture(url) {
+    const u = String(url || '');
+    if (state.settings.captureAll) return true;
+    if (state.settings.capture) return /actfans|anchorstardiscover|wgapi/.test(u);
+    return false;
   }
   function classifyCaptures() {
     let list = [];
@@ -346,7 +358,7 @@
       w.fetch = function (input, init) {
         try {
           const url = typeof input === 'string' ? input : (input && input.url) || '';
-          if (/actfans|anchorstardiscover|wgapi/.test(url)) {
+          if (shouldCapture(url)) {
             recordCapture({ ts: Date.now(), method: (init && init.method) || 'GET', url: String(url), body: bodyToString(init && init.body) });
           }
         } catch (e) {}
@@ -364,11 +376,25 @@
         };
         XHR.prototype.send = function (b) {
           try {
-            if (this.__dafU && /actfans|anchorstardiscover|wgapi/.test(String(this.__dafU))) {
+            if (this.__dafU && shouldCapture(this.__dafU)) {
               recordCapture({ ts: Date.now(), method: this.__dafM || 'GET', url: String(this.__dafU), body: bodyToString(b) });
             }
           } catch (e) {}
           return origSend.apply(this, arguments);
+        };
+      }
+    } catch (e) {}
+    // sendBeacon 兜底（部分活动页用 beacon 提交写操作）
+    try {
+      if (w.navigator && typeof w.navigator.sendBeacon === 'function') {
+        const origBeacon = w.navigator.sendBeacon.bind(w.navigator);
+        w.navigator.sendBeacon = function (url, data) {
+          try {
+            if (shouldCapture(url)) {
+              recordCapture({ ts: Date.now(), method: 'BEACON', url: String(url), body: bodyToString(data) });
+            }
+          } catch (e) {}
+          return origBeacon(url, data);
         };
       }
     } catch (e) {}
@@ -1611,6 +1637,8 @@
       '<div class="daf-view" data-view="set" style="display:none">' +
         '<div class="daf-row"><label>抓包学习模式</label><input type="checkbox" id="dafCapture">' +
           '<span class="daf-hint">开启后手动切换鱼竿/鱼饵、领取图鉴、购买鱼饵各一次，脚本自动记住接口参数</span></div>' +
+        '<div class="daf-row"><label>全量抓包（调试）</label><input type="checkbox" id="dafCaptureAll">' +
+          '<span class="daf-hint">记录所有请求（跳过图片/样式/脚本）。找未知购买接口时：清空记录 → 操作一次 → 查看抓包记录</span></div>' +
         '<div class="daf-row"><label>抓包记录</label><button id="dafCaptureView" class="daf-btn ghost">查看抓包记录</button>' +
           '<button id="dafCaptureClear" class="daf-btn ghost">清空</button>' +
           '<span class="daf-hint">查看手动操作是否被记录、以及已学习到的接口模板</span></div>' +
@@ -1670,6 +1698,7 @@
     panel.querySelector('#dafRodPref').addEventListener('change', () => { state.settings.fishing.rodPref = panel.querySelector('#dafRodPref').value; saveSettings(state.settings); });
     panel.querySelector('#dafBaitPref').addEventListener('change', () => { state.settings.fishing.baitPref = panel.querySelector('#dafBaitPref').value; saveSettings(state.settings); });
     panel.querySelector('#dafCapture').addEventListener('change', () => { state.settings.capture = panel.querySelector('#dafCapture').checked; saveSettings(state.settings); });
+    panel.querySelector('#dafCaptureAll').addEventListener('change', () => { state.settings.captureAll = panel.querySelector('#dafCaptureAll').checked; saveSettings(state.settings); });
 
     syncUIFromSettings();
   }
@@ -1681,6 +1710,7 @@
     setVal('dafRodPref', s.fishing.rodPref);
     setVal('dafBaitPref', s.fishing.baitPref);
     setVal('dafCapture', s.capture, true);
+    setVal('dafCaptureAll', s.captureAll, true);
     setVal('dafProbeLimit', s.star.probeLimit);
     setVal('dafMaxAttempts', s.star.maxAttempts);
     setVal('dafDailyAction', s.star.dailyAction);
@@ -1701,6 +1731,7 @@
   function saveSettingsFromUI() {
     const s = state.settings;
     s.capture = panel.querySelector('#dafCapture').checked;
+    s.captureAll = panel.querySelector('#dafCaptureAll').checked;
     s.star.probeLimit = Math.min(30, Math.max(1, Number(panel.querySelector('#dafProbeLimit').value) || 12));
     s.star.maxAttempts = Math.min(5, Math.max(1, Number(panel.querySelector('#dafMaxAttempts').value) || 5));
     s.star.dailyAction = panel.querySelector('#dafDailyAction').value;
