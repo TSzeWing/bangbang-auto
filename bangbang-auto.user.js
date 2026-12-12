@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         邦邦的乱炖锅
 // @namespace    local.bangbang.auto
-// @version      0.5.5
+// @version      0.5.6
 // @description  1) 斗鱼粉丝钓鱼：直播间窗口自动抛竿/收杆（收杆失败自动重试），自动选择鱼竿/鱼饵，可选自动购买中级鱼饵（鱼翅不足自动停止），可选自动领取本房图鉴/我的图鉴奖励（陪伴印章）；2) 全民星推荐：自动寻找有金币的直播间，跳转挂机（仅工作页自动暂停视频，不影响你正在看的直播间）并按服务端时机自适应领取红包，领完自动关闭直播间。保守节奏防封：单工作页、请求间隔≥10秒、随机抖动、可单次领取。
 // @author       local
 // @license      MIT
@@ -974,8 +974,7 @@
     { url: 'room', type: 2, period: 1, label: '本房图鉴·类型2·每周' },
     { url: 'room', type: 2, period: 0, label: '本房图鉴·类型2·永久' },
   ];
-  const GUIDE_MAX_PER_RUN = 5;
-  const guideFailedKeys = new Set();
+  const GUIDE_MAX_PER_RUN = 30; // 每轮最多领取个数（图鉴一次性/每周，风险低，放大到可一轮覆盖全部鱼种）
   const guideSampleLogged = new Set();
 
   function isGuideClaimable(it) {
@@ -1005,12 +1004,10 @@
       return true;
     }
     const msg = String((j && j.msg) || '无响应');
-    if (/已领|重复|不能|失败|不存在|无权|未点亮|条件/.test(msg)) {
-      guideFailedKeys.add(String(accType) + ':' + String(fishId));
-    } else {
+    if (!/已领|重复|不能|失败|不存在|无权|未点亮|条件/.test(msg)) {
       log('[图鉴] 领取未成功（' + combo.label + '，' + (it.name || ('fishId=' + fishId)) + '）: ' + msg, 'warn');
-      guideFailedKeys.add(String(accType) + ':' + String(fishId));
     }
+    // 失败不再做会话级记忆：下一轮会重试（已领/未点亮的服务端会拒绝，无副作用）
     return false;
   }
 
@@ -1040,16 +1037,19 @@
         if (claimed >= GUIDE_MAX_PER_RUN) break;
         if (!isGuideClaimable(it)) continue;
         const key = String(it.accType != null ? it.accType : it.id) + ':' + String(it.fishId != null ? it.fishId : '');
-        if (claimedThisRun.has(key) || guideFailedKeys.has(key)) continue;
+        if (claimedThisRun.has(key)) continue;
         claimedThisRun.add(key);
         const ok = await claimGuide(it, combo);
         if (ok) claimed += 1;
-        else guideFailedKeys.add(key);
-        await sleep(3000 + Math.floor(Math.random() * 3000));
+        await sleep(2000 + Math.floor(Math.random() * 2000)); // 领取间隔 2~4 秒
       }
     }
-    if (claimed > 0) log('[图鉴] 本轮共领取 ' + claimed + ' 个图鉴奖励');
-    else log('[图鉴] 本轮没有可领取的图鉴奖励（若认为有可领的，请把上方「条目示例」日志发我核对）');
+    if (claimed > 0) {
+      log('[图鉴] 本轮共领取 ' + claimed + ' 个图鉴奖励', 'success');
+      showToast('🎁 图鉴领取完成', '本轮共领取 ' + claimed + ' 个图鉴奖励', 'success');
+    } else {
+      log('[图鉴] 本轮没有可领取的图鉴奖励（若认为有可领的，请把上方「条目示例」日志发我核对）');
+    }
   }
 
   /* ==========================================================================
@@ -1708,13 +1708,8 @@
           }
         } else {
           if (icon.parentElement !== c.el) {
-            // 保持原有图标顺序：优先插在“收起箭头/更多/工具”类节点之前，否则末尾追加
-            let marker = null;
-            try {
-              marker = c.el.querySelector('[class*="arrow"],[class*="Arrow"],[class*="more"],[class*="More"],[class*="expand"],[class*="Expand"],[class*="tool"],[class*="Tool"]');
-            } catch (e) {}
-            if (marker) c.el.insertBefore(icon, marker);
-            else c.el.appendChild(icon);
+            // 保持与上一版一致：直接追加到容器末尾
+            c.el.appendChild(icon);
           }
         }
         icon.classList.remove('floating');
