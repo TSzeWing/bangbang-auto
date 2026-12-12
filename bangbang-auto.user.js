@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         bangbang-auto
 // @namespace    local.bangbang.auto
-// @version      0.5.0
+// @version      0.5.1
 // @description  1) 斗鱼粉丝钓鱼：直播间窗口自动抛竿/收杆（收杆失败自动重试），自动选择鱼竿/鱼饵，可选自动购买中级鱼饵（鱼翅不足自动停止），可选自动领取本房图鉴/我的图鉴奖励（陪伴印章）；2) 全民星推荐：自动寻找有金币的直播间，跳转挂机（仅工作页自动暂停视频，不影响你正在看的直播间）并按服务端时机自适应领取红包，领完自动关闭直播间。保守节奏防封：单工作页、请求间隔≥10秒、随机抖动、可单次领取。
 // @author       local
 // @license      MIT
@@ -19,7 +19,6 @@
 // 然后在 Tampermonkey 里「实用工具 → 从 URL 安装」填入
 // https://raw.githubusercontent.com/你的用户名/bangbang-auto/main/bangbang-auto.user.js
 // 之后每次更新版本号，在 Tampermonkey 管理面板点「检查更新」即可一键在线更新。
-
 
 (function () {
   'use strict';
@@ -203,10 +202,9 @@
   }
 
   /* ==========================================================================
-   * 抓包学习模式（用于学习鱼竿/鱼饵切换接口）
+   * 抓包学习模式（用于学习鱼竿/鱼饵/图鉴/购买接口）
    * ======================================================================== */
   let captureInstalled = false;
-  /* 请求体序列化：兼容 FormData / URLSearchParams / 对象 / 字符串 */
   function bodyToString(b) {
     if (typeof b === 'string') return b;
     if (b == null) return '';
@@ -221,7 +219,6 @@
   }
   function recordCapture(entry) {
     if (!state.settings.capture && !state.settings.captureAll) return;
-    // 全量调试模式：跳过静态资源，其余全部记录（用于寻找未知接口）
     if (state.settings.captureAll && !state.settings.capture) {
       const u = String(entry.url || '');
       if (/\.(png|jpe?g|gif|webp|svg|ico|css|mjs?|woff2?|ttf|mp4|m3u8|ts|flv)(\?|$)/i.test(u)) return;
@@ -270,8 +267,6 @@
     learn(K.LEARN_GUIDE, guide, '图鉴领取');
     learn(K.LEARN_BUY, buy, '鱼饵购买');
   }
-
-  /* 查看已学习的接口模板与抓包记录（用于排查“有没有抓到”） */
   function showLearnedStatus() {
     const names = {};
     names[K.LEARN_ROD] = '鱼竿切换';
@@ -315,41 +310,6 @@
     try { GM_setValue(K.CAPTURE, []); } catch (e) {}
     log('[抓包] 抓包记录已清空（已学习的接口模板保留）');
   }
-  /* 商城商品采集：访问钓鱼商城页时自动抓取“商品编码↔名称”（购买好运鱼钩需要） */
-  function scrapeShopItems() {
-    try {
-      const items = [];
-      const push = (code, text) => {
-        if (!code) return;
-        items.push({ code: String(code), text: String(text || '').slice(0, 40) });
-      };
-      for (const o of Array.from(document.querySelectorAll('option') || [])) {
-        const v = String(o.value || '');
-        const t = String(o.textContent || '');
-        if (/^(PROP_|FREE_PROP_|YC_|BAIT_|HOOK_)/i.test(v) || /鱼钩|鱼饵|印章|水手|心动卡/.test(t)) push(v, t);
-      }
-      for (const n of Array.from(document.querySelectorAll('[data-value],[data-code],[data-index]') || [])) {
-        const v = String(n.getAttribute('data-value') || n.getAttribute('data-code') || n.getAttribute('data-index') || '');
-        if (/^(PROP_|FREE_PROP_|YC_|BAIT_|HOOK_)/i.test(v)) push(v, n.textContent);
-      }
-      if (!items.length) return;
-      const uniq = [];
-      const seen = new Set();
-      for (const it of items) {
-        const key = it.code + '|' + it.text;
-        if (seen.has(key)) continue;
-        seen.add(key);
-        uniq.push(it);
-      }
-      let old = [];
-      try { old = GM_getValue(K.SHOP_ITEMS, []); } catch (e) {}
-      if (JSON.stringify(old) !== JSON.stringify(uniq)) {
-        try { GM_setValue(K.SHOP_ITEMS, uniq.slice(0, 60)); } catch (e) {}
-        log('[商城] 已采集商品列表 ' + uniq.length + ' 项（含编码），购买鱼饵将使用其中的“好运鱼钩”', 'success');
-      }
-    } catch (e) {}
-  }
-
   function installCaptureHook() {
     if (captureInstalled) return;
     captureInstalled = true;
@@ -385,7 +345,6 @@
         };
       }
     } catch (e) {}
-    // sendBeacon 兜底（部分活动页用 beacon 提交写操作）
     try {
       if (w.navigator && typeof w.navigator.sendBeacon === 'function') {
         const origBeacon = w.navigator.sendBeacon.bind(w.navigator);
@@ -400,8 +359,39 @@
       }
     } catch (e) {}
   }
-
-  /* 按模板重放已学习的接口：自动替换 rid/ctn/物品ID（accType/index 也会被替换为物品ID） */
+  function scrapeShopItems() {
+    try {
+      const items = [];
+      const push = (code, text) => {
+        if (!code) return;
+        items.push({ code: String(code), text: String(text || '').slice(0, 40) });
+      };
+      for (const o of Array.from(document.querySelectorAll('option') || [])) {
+        const v = String(o.value || '');
+        const t = String(o.textContent || '');
+        if (/^(PROP_|FREE_PROP_|YC_|BAIT_|HOOK_)/i.test(v) || /鱼钩|鱼饵|印章|水手|心动卡/.test(t)) push(v, t);
+      }
+      for (const n of Array.from(document.querySelectorAll('[data-value],[data-code],[data-index]') || [])) {
+        const v = String(n.getAttribute('data-value') || n.getAttribute('data-code') || n.getAttribute('data-index') || '');
+        if (/^(PROP_|FREE_PROP_|YC_|BAIT_|HOOK_)/i.test(v)) push(v, n.textContent);
+      }
+      if (!items.length) return;
+      const uniq = [];
+      const seen = new Set();
+      for (const it of items) {
+        const key = it.code + '|' + it.text;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        uniq.push(it);
+      }
+      let old = [];
+      try { old = GM_getValue(K.SHOP_ITEMS, []); } catch (e) {}
+      if (JSON.stringify(old) !== JSON.stringify(uniq)) {
+        try { GM_setValue(K.SHOP_ITEMS, uniq.slice(0, 60)); } catch (e) {}
+        log('[商城] 已采集商品列表 ' + uniq.length + ' 项（含编码），购买鱼饵将使用其中的“好运鱼钩”', 'success');
+      }
+    } catch (e) {}
+  }
   function buildReplayBody(tpl, rid, itemId) {
     if (!tpl || !tpl.body) return null;
     let params;
@@ -423,7 +413,6 @@
     settings: loadSettings(),
     fishingRunning: false,
     fishingNow: { end: 0 },
-    fishStats: { casts: 0, count: 0, weight: 0 },
     starRunning: false,
     starOneShot: false,
     starSessionBags: 0,
@@ -460,7 +449,7 @@
   }
 
   /* ==========================================================================
-   * 跨窗口互斥锁：同一房间的钓鱼 / 星推荐只允许一个窗口运行，防止两个窗口重复操作
+   * 跨窗口互斥锁：同一房间的钓鱼 / 星推荐只允许一个窗口运行
    * ======================================================================== */
   const myTabId = Math.random().toString(36).slice(2) + Date.now().toString(36);
   function lockKeyOf(k) { return 'daf_lock_' + k; }
@@ -471,15 +460,11 @@
     const o = readLock(k);
     const now = Date.now();
     if (o && now - Number(o.t || 0) < 15000) {
-      return o.tab === myTabId; // 锁被他人持有且未过期
+      return o.tab === myTabId;
     }
-    // 锁过期/不存在：尝试接管（写后读回校验）
     try { GM_setValue(lockKeyOf(k), { t: now, tab: myTabId }); } catch (e) { return true; }
     const o2 = readLock(k);
     return !!(o2 && o2.tab === myTabId);
-  }
-  function refreshLock(k) {
-    try { GM_setValue(lockKeyOf(k), { t: Date.now(), tab: myTabId }); } catch (e) {}
   }
 
   /* ==========================================================================
@@ -520,13 +505,11 @@
   function inFishingWindow() {
     const mode = state.settings.fishing.mode;
     if (mode === 'all') return true;
-    if (mode === 'manual') return false;
     const now = new Date();
     const h = now.getHours(), m = now.getMinutes();
     return (h >= 12 && m < 30) || (h === 0 && m < 30);
   }
 
-  /* 按偏好挑选鱼饵/鱼竿：inUse 优先，否则按数值属性取最高，兜底取最后一个 */
   function pickItem(list, pref) {
     if (!Array.isArray(list) || !list.length) return null;
     const inUse = list.find((it) => it && it.inUse);
@@ -549,12 +532,10 @@
       return best || list[list.length - 1];
     }
     if (pref === 'first') return list[0];
-    return list[list.length - 1]; // 'last'
+    return list[list.length - 1];
   }
 
-  /* 鱼饵 id → 名称映射（现网 baits 条目只有 id，没有 name 字段） */
   const BAIT_NAMES = { 1: '普通鱼饵', 2: '中级鱼饵' };
-
   function itemName(it) { return (it && (it.name || it.title)) || (it && it.id) || ''; }
   function baitName(b) {
     if (!b) return '';
@@ -562,6 +543,71 @@
     if (n) return String(n);
     const mapped = BAIT_NAMES[Number(b.id)];
     return mapped || String(b.id);
+  }
+
+  function getBaits(data) {
+    if (!data) return null;
+    const keys = ['baits', 'baitList', 'gears', 'gearList', 'tackle', 'fishGear', 'fishGearList'];
+    for (const k of keys) {
+      if (Array.isArray(data[k]) && data[k].length) return data[k];
+    }
+    return Array.isArray(data.baits) ? data.baits : null;
+  }
+  function baitStockInfo(b) {
+    for (const k of ['num', 'count', 'remain', 'stock', 'left', 'amount', 'baitNum', 'remainNum', 'total', 'quantity']) {
+      if (!b || b[k] === undefined || b[k] === null || b[k] === '') continue;
+      const v = Number(b[k]);
+      if (Number.isFinite(v)) return { value: v, known: true };
+    }
+    return { value: 0, known: false };
+  }
+  function baitStock(b) { return baitStockInfo(b).value; }
+
+  function findShopItem(data, nameRe) {
+    try {
+      const saved = GM_getValue(K.SHOP_ITEMS, null);
+      if (Array.isArray(saved)) {
+        const hit = saved.find((x) => x && nameRe.test(String(x.text || '')));
+        if (hit && hit.code) return { value: hit.code, name: hit.text };
+      }
+    } catch (e) {}
+    if (!data) return null;
+    const keys = ['shopList', 'shopGoods', 'convertList', 'exchangeList', 'goodsList', 'goods', 'mallList', 'exchangeGoods', 'shopItems'];
+    for (const k of keys) {
+      if (!Array.isArray(data[k])) continue;
+      const it = data[k].find((x) => x && nameRe.test(String(x.name || x.title || x.text || '')));
+      if (it) return it;
+    }
+    for (const k of ['shop', 'convert', 'exchange', 'mall']) {
+      const sub = data[k];
+      if (!sub || typeof sub !== 'object') continue;
+      for (const k2 of ['list', 'items', 'goods', 'goodsList']) {
+        const arr = sub[k2];
+        if (!Array.isArray(arr)) continue;
+        const it = arr.find((x) => x && nameRe.test(String(x.name || x.title || x.text || '')));
+        if (it) return it;
+      }
+    }
+    return null;
+  }
+
+  function logHomePageShape(data) {
+    if (state.homeLogged) return;
+    state.homeLogged = true;
+    try {
+      const keys = Object.keys(data || {}).join(', ');
+      log('[钓鱼] 首页数据结构（字段: ' + keys + '）', 'warn');
+      const baits = getBaits(data);
+      if (Array.isArray(baits) && baits.length) {
+        const desc = baits.map((b) => baitName(b) + '×' + baitStockInfo(b).value + (b && b.inUse ? '(使用中)' : '')).join('，');
+        log('[钓鱼] 鱼饵/渔具清单: ' + desc, 'warn');
+        try {
+          log('[钓鱼] 鱼饵条目原始结构: ' + JSON.stringify(baits.slice(0, 3)).slice(0, 600), 'warn');
+        } catch (e) {}
+      } else {
+        log('[钓鱼] 未在常见字段中找到鱼饵列表（baits/gears 等）', 'warn');
+      }
+    } catch (e) {}
   }
 
   async function useRod(rod) {
@@ -590,7 +636,6 @@
       url = tpl.url || CFG.CHANGEBAIT;
       body = buildReplayBody(tpl, rid, bait.id != null ? bait.id : bait.baitId);
     } else {
-      // 默认通道：fishing/changeBait（现网抓包确认：ctn&rid&baitId）
       body = new URLSearchParams({ ctn: getCcnSync(), rid: rid, baitId: String(bait.id != null ? bait.id : bait.baitId) }).toString();
     }
     const r = await pageFetch(url, { method: 'POST', headers: FORM_H, body });
@@ -599,7 +644,6 @@
       return true;
     }
     if (r.json) log('[钓鱼] 切换鱼饵失败: ' + JSON.stringify(r.json), 'warn');
-    // 兜底：钓鱼页面上按“使用”按钮文本模拟点击
     const clicked = tryClickUseButton(itemName(bait));
     if (clicked) { await sleep(800); return true; }
     return false;
@@ -624,79 +668,6 @@
     return hit;
   }
 
-  function getBaits(data) {
-    if (!data) return null;
-    // 鱼饵可能位于 baits/baitList，也可能在“渔具”字段下（gears/tackle 等）
-    const keys = ['baits', 'baitList', 'gears', 'gearList', 'tackle', 'fishGear', 'fishGearList'];
-    for (const k of keys) {
-      if (Array.isArray(data[k]) && data[k].length) return data[k];
-    }
-    return Array.isArray(data.baits) ? data.baits : null;
-  }
-
-  /* 在首页数据中找商城/兑换商品列表里的指定商品（如“好运鱼钩”，1 个 = 100 中级鱼饵） */
-  function findShopItem(data, nameRe) {
-    // 优先使用商城里采集到的商品编码（PROP_/FREE_PROP_/YC_ 等）
-    try {
-      const saved = GM_getValue(K.SHOP_ITEMS, null);
-      if (Array.isArray(saved)) {
-        const hit = saved.find((x) => x && nameRe.test(String(x.text || '')));
-        if (hit && hit.code) return { value: hit.code, name: hit.text };
-      }
-    } catch (e) {}
-    if (!data) return null;
-    const keys = ['shopList', 'shopGoods', 'convertList', 'exchangeList', 'goodsList', 'goods', 'mallList', 'exchangeGoods', 'shopItems'];
-    for (const k of keys) {
-      if (!Array.isArray(data[k])) continue;
-      const it = data[k].find((x) => x && nameRe.test(String(x.name || x.title || x.text || '')));
-      if (it) return it;
-    }
-    // 也检查嵌套在 shop/convert 对象里的列表
-    for (const k of ['shop', 'convert', 'exchange', 'mall']) {
-      const sub = data[k];
-      if (!sub || typeof sub !== 'object') continue;
-      for (const k2 of ['list', 'items', 'goods', 'goodsList']) {
-        const arr = sub[k2];
-        if (!Array.isArray(arr)) continue;
-        const it = arr.find((x) => x && nameRe.test(String(x.name || x.title || x.text || '')));
-        if (it) return it;
-      }
-    }
-    return null;
-  }
-
-  /* 首页数据结构自发现：启动后记录一次数据字段与鱼饵清单，便于排查适配问题 */
-  function logHomePageShape(data) {
-    if (state.homeLogged) return;
-    state.homeLogged = true;
-    try {
-      const keys = Object.keys(data || {}).join(', ');
-      log('[钓鱼] 首页数据结构（字段: ' + keys + '）', 'warn');
-      const baits = getBaits(data);
-      if (Array.isArray(baits) && baits.length) {
-        const desc = baits.map((b) => baitName(b) + '×' + baitStockInfo(b).value + (b && b.inUse ? '(使用中)' : '')).join('，');
-        log('[钓鱼] 鱼饵/渔具清单: ' + desc, 'warn');
-        // 输出前 3 条原始结构，便于确认库存字段名
-        try {
-          log('[钓鱼] 鱼饵条目原始结构: ' + JSON.stringify(baits.slice(0, 3)).slice(0, 600), 'warn');
-        } catch (e) {}
-      } else {
-        log('[钓鱼] 未在常见字段中找到鱼饵列表（baits/gears 等）', 'warn');
-      }
-    } catch (e) {}
-  }
-
-  /* 库存解析：返回 {value, known}。known=false 表示该字段不存在（不能盲目判定为 0） */
-  function baitStockInfo(b) {
-    for (const k of ['num', 'count', 'remain', 'stock', 'left', 'amount', 'baitNum', 'remainNum', 'total', 'quantity']) {
-      if (!b || b[k] === undefined || b[k] === null || b[k] === '') continue;
-      const v = Number(b[k]);
-      if (Number.isFinite(v)) return { value: v, known: true };
-    }
-    return { value: 0, known: false };
-  }
-  function baitStock(b) { return baitStockInfo(b).value; }
-
   async function ensureBait(data) {
     const baits = getBaits(data);
     if (!baits || !baits.length) return null;
@@ -704,7 +675,6 @@
     if (inUse) return inUse;
     const want = pickItem(baits, state.settings.fishing.baitPref);
     if (!want) return null;
-    // 节流：鱼饵自动选择失败时每 30 秒最多尝试一次，避免刷请求
     const now = Date.now();
     if (now - state.baitLastTry < 30000) return null;
     state.baitLastTry = now;
@@ -717,22 +687,35 @@
       }
       return null;
     }
-    // 重新拉取首页确认 inUse
     const rid = getRoomId();
     const r2 = await pageFetch(CFG.HOMEPAGE + '?rid=' + rid + '&opt=1');
     const d2 = r2.json && Number(r2.json.error) === 0 ? r2.json.data : null;
     const baits2 = getBaits(d2);
     const nowInUse = baits2 && baits2.find((b) => b && b.inUse);
     if (nowInUse) { state.baitWarned = false; log('[钓鱼] 鱼饵已切换: ' + baitName(nowInUse), 'success'); return nowInUse; }
-    // 服务端没有回显 inUse：按“已切换”处理并继续抛竿，避免每轮反复切换
     log('[钓鱼] 服务端尚未回显鱼饵使用状态，按已切换处理并尝试抛竿', 'warn');
     return want;
   }
 
+  async function ensureRod(data) {
+    if (state.rodTried) return;
+    state.rodTried = true;
+    const rods = data && (Array.isArray(data.rods) ? data.rods : (Array.isArray(data.rodList) ? data.rodList : null));
+    if (!rods || !rods.length) return;
+    const inUse = rods.find((r) => r && (r.inUse || r.using));
+    if (inUse) return;
+    const want = pickItem(rods, state.settings.fishing.rodPref);
+    if (!want) return;
+    log('[钓鱼] 当前无使用中的鱼竿，尝试自动选择: ' + (itemName(want) || want.id));
+    const ok = await useRod(want);
+    if (!ok) {
+      log('[钓鱼] 自动选择鱼竿失败。建议开启「抓包学习」后手动切换一次鱼竿', 'warn');
+    }
+  }
+
   /* ==========================================================================
-   * 自动购买中级鱼饵（鱼翅不足时自动停止；购买接口参数由抓包学习）
+   * 鱼饵购买：赠送“好运鱼钩”礼物（1 个 = 中级鱼饵×100）
    * ======================================================================== */
-  /* 统一处理购买响应 */
   function handleBuyResponse(r) {
     const j = r.json;
     if (j && Number(j.error) === 0) {
@@ -752,7 +735,6 @@
     const bizId = Number(state.settings.fishing.midBaitId) || 2;
     let tpl = null;
     try { tpl = GM_getValue(K.LEARN_BUY, null); } catch (e) {}
-    // 1) 抓包学习到的模板优先
     if (tpl && tpl.body) {
       const code = mid.code || mid.index || mid.id;
       const body = buildReplayBody(tpl, rid, code);
@@ -761,8 +743,6 @@
       if (res.ok || res.fins) return res;
       log('[鱼饵购买] 学习模板购买失败，改走好运鱼钩赠送通道', 'warn');
     }
-    // 2) 现网确认通道：给直播间赠送“好运鱼钩”礼物（1 个 = 中级鱼饵×100）
-    //    现网抓包样本：giftId=25008&giftCount=1&roomId=X&bizExt={"type":"fishingBait","bizId":2}&skinId=0
     const bizExt = JSON.stringify({ type: 'fishingBait', bizId: bizId });
     const giftBody = new URLSearchParams({
       giftId: String(giftId), giftCount: '1', roomId: rid, bizExt: bizExt, skinId: '0',
@@ -770,8 +750,7 @@
     log('[鱼饵购买] 通过赠送好运鱼钩购买（giftId=' + giftId + '，1 个 = 中级鱼饵×100）');
     const gr = await pageFetch(CFG.GIFT_DONATE, { method: 'POST', headers: FORM_H, body: giftBody });
     const gres = handleBuyResponse(gr);
-    if (gres.ok || gres.fins || gres.noJson) return gres; // noJson 时避免重复购买
-    // 3) 兜底：商城兑换 convert/convertOpt
+    if (gres.ok || gres.fins || gres.noJson) return gres;
     const hook = findShopItem(data, /好运鱼钩/);
     if (hook) {
       const code = hook.value || hook.index || hook.code || hook.id;
@@ -782,7 +761,6 @@
         return handleBuyResponse(r);
       }
     }
-    // 4) 都拿不到：手动点击时打开商城页面引导
     if (manual) {
       log('[鱼饵购买] 所有购买通道均未成功。已打开商城页面，请开启「抓包学习」后手动购买一次好运鱼钩，脚本将记住参数', 'warn');
       try { window.open('https://www.douyu.com/pages/fish-act/shop?rid=' + rid, '_blank'); } catch (e) {}
@@ -810,19 +788,17 @@
     }
     const stockInfo = baitStockInfo(mid);
     if (stockInfo.known && stockInfo.value > 0) {
-      if (!mid.inUse) await useBait(mid); // 有库存且未使用 → 切换使用
+      if (!mid.inUse) await useBait(mid);
       if (manual) log('[鱼饵购买] 当前中级鱼饵库存 ' + stockInfo.value + '，无需购买，已确保使用中');
       return;
     }
     if (!stockInfo.known && !demand && !manual) {
-      // 库存字段未知：不盲目购买（避免误烧鱼翅），等抛竿返回 1005003 再触发购买
       if (!state.buyWarnedOnce) {
         state.buyWarnedOnce = true;
         log('[鱼饵购买] 库存字段未知，暂不预购；抛竿若返回“鱼饵不足”会自动触发购买', 'warn');
       }
       return;
     }
-    // 库存为 0（或未知但确认不足）→ 购买好运鱼钩（1 个 = 100 中级鱼饵）
     if (!manual && !demand) {
       const cap = Math.max(0, Number(state.settings.fishing.buyDailyCap) || 0);
       if (cap > 0 && state.buyToday >= cap) {
@@ -844,7 +820,6 @@
     }
   }
 
-  /* 手动按钮：立即购买中级鱼饵 */
   async function manualBuyBait() {
     const rid = getRoomId();
     if (!rid) { log('[鱼饵购买] 未识别到房间号（rid）', 'warn'); return; }
@@ -853,30 +828,92 @@
     const d = r.json && Number(r.json.error) === 0 ? r.json.data : null;
     if (!d) { log('[鱼饵购买] 获取钓鱼首页失败: ' + (r.json ? (r.json.msg || r.json.error) : '无响应'), 'error'); return; }
     logHomePageShape(d);
-    state.buyStopped = false; // 手动按钮重置“已停止”状态
+    state.buyStopped = false;
     await ensureMidBait(d, true);
   }
 
-  /* 手动按钮：立即检查图鉴并领取 */
   async function manualGuideCheck() {
     log('[图鉴] 手动检查图鉴奖励…');
     await guideCheck();
   }
 
-  async function ensureRod(data) {
-    if (state.rodTried) return; // 每次启动只尝试一次自动选竿，失败不刷请求
-    state.rodTried = true;
-    const rods = data && (Array.isArray(data.rods) ? data.rods : (Array.isArray(data.rodList) ? data.rodList : null));
-    if (!rods || !rods.length) return;
-    const inUse = rods.find((r) => r && (r.inUse || r.using));
-    if (inUse) return;
-    const want = pickItem(rods, state.settings.fishing.rodPref);
-    if (!want) return;
-    log('[钓鱼] 当前无使用中的鱼竿，尝试自动选择: ' + (itemName(want) || want.id));
-    const ok = await useRod(want);
-    if (!ok) {
-      log('[钓鱼] 自动选择鱼竿失败。建议开启「抓包学习」后手动切换一次鱼竿', 'warn');
+  /* ==========================================================================
+   * 收杆 / 抛竿
+   * ======================================================================== */
+  async function loadFishNames() {
+    const rid = getRoomId();
+    if (!rid) return;
+    try {
+      const r = await pageFetch(CFG.ROOMACCLIST + '?rid=' + rid + '&type=1&period=1');
+      const d = r.json && Number(r.json.error) === 0 ? r.json.data : null;
+      const list = d && (Array.isArray(d.accList) ? d.accList : []);
+      if (!Array.isArray(list) || !list.length) return;
+      for (const it of list) {
+        if (it && it.fishId != null && it.name) state.fishNames[String(it.fishId)] = String(it.name);
+      }
+      if (Object.keys(state.fishNames).length) {
+        log('[钓鱼] 已加载鱼种名称 ' + Object.keys(state.fishNames).length + ' 种');
+      }
+    } catch (e) {}
+  }
+
+  function fishDisplayName(fish) {
+    if (!fish) return '鱼';
+    const id = fish.id != null ? fish.id : (fish.fishId != null ? fish.fishId : '');
+    return state.fishNames[String(id)] || fish.name || '鱼';
+  }
+
+  async function reelIn(retriesLeft) {
+    retriesLeft = (retriesLeft === undefined) ? 2 : retriesLeft;
+    const rid = getRoomId();
+    const body = new URLSearchParams({ ctn: getCcnSync(), rid: rid }).toString();
+    const r = await pageFetch(CFG.REELIN, { method: 'POST', headers: FORM_H, body });
+    const j = r.json;
+    if (!j) { log('[钓鱼] 收杆接口无响应', 'error'); return false; }
+    if (Number(j.error) !== 0) {
+      const r2 = await pageFetch(CFG.HOMEPAGE + '?rid=' + rid + '&opt=1');
+      const d2 = r2.json && Number(r2.json.error) === 0 ? r2.json.data : null;
+      if (d2 && d2.fishing && Number(d2.fishing.stat) === 0) {
+        state.fishingNow.end = 0;
+        state.lastReelAt = Date.now();
+        log('[钓鱼] 收杆完成（服务端已复位）');
+        return true;
+      }
+      if (Number(j.error) === 1001007 && retriesLeft > 0) {
+        log('[钓鱼] 收杆返回 1001007（状态未就绪），3 秒后重试（剩余 ' + retriesLeft + ' 次）', 'warn');
+        await sleep(3000);
+        return reelIn(retriesLeft - 1);
+      }
+      log('[钓鱼] 收杆失败: error=' + j.error + ' msg=' + j.msg + '（下一轮继续尝试）', 'warn');
+      showToast('⚠️ 收杆失败', 'error=' + j.error + ' ' + (j.msg || ''), 'error');
+      return false;
     }
+    state.fishingNow.end = 0;
+    state.lastReelAt = Date.now();
+    const fish = (j.data && j.data.fish) || null;
+    const fishNm = fishDisplayName(fish);
+    const wei = fish ? Number(fish.wei) || 0 : 0;
+    let msg = '[钓鱼] 收杆成功';
+    let toastBody = '';
+    if (fish) {
+      stats.fish.count += 1;
+      stats.fish.weight += wei;
+      msg += '：获得' + fishNm + (wei ? (' ' + wei + '斤') : '');
+      toastBody = '获得 ' + fishNm + (wei ? (' ' + wei + '斤') : '');
+    }
+    const awards = (j.data && Array.isArray(j.data.awards)) ? j.data.awards : [];
+    const awardTexts = [];
+    for (const a of awards) {
+      if (a && a.awardName) {
+        msg += '，' + a.awardName + '×' + a.awardNum;
+        awardTexts.push(a.awardName + '×' + a.awardNum);
+      }
+    }
+    if (awardTexts.length) toastBody += (toastBody ? '，' : '') + awardTexts.join('，');
+    saveStats(stats); updateButtons();
+    log(msg, 'success');
+    if (toastBody) showToast('🎣 收杆成功', toastBody, 'success');
+    return true;
   }
 
   async function castFish(data) {
@@ -917,89 +954,9 @@
     log('[钓鱼] 抛竿失败: error=' + j.error + ' msg=' + j.msg, 'warn');
   }
 
-  /* 钓到的鱼名映射：从图鉴列表取 fishId → 名称（收杆接口只返回 fish.id 和斤数） */
-  async function loadFishNames() {
-    const rid = getRoomId();
-    if (!rid) return;
-    try {
-      const r = await pageFetch(CFG.ROOMACCLIST + '?rid=' + rid + '&type=1&period=1');
-      const d = r.json && Number(r.json.error) === 0 ? r.json.data : null;
-      const list = d && (Array.isArray(d.accList) ? d.accList : []);
-      if (!Array.isArray(list) || !list.length) return;
-      for (const it of list) {
-        if (it && it.fishId != null && it.name) state.fishNames[String(it.fishId)] = String(it.name);
-      }
-      if (Object.keys(state.fishNames).length) {
-        log('[钓鱼] 已加载鱼种名称 ' + Object.keys(state.fishNames).length + ' 种');
-      }
-    } catch (e) {}
-  }
-
-  function fishDisplayName(fish) {
-    if (!fish) return '鱼';
-    const id = fish.id != null ? fish.id : (fish.fishId != null ? fish.fishId : '');
-    return state.fishNames[String(id)] || fish.name || '鱼';
-  }
-
-  async function reelIn(retriesLeft) {
-    retriesLeft = (retriesLeft === undefined) ? 2 : retriesLeft;
-    const rid = getRoomId();
-    const body = new URLSearchParams({ ctn: getCcnSync(), rid: rid }).toString();
-    const r = await pageFetch(CFG.REELIN, { method: 'POST', headers: FORM_H, body });
-    const j = r.json;
-    if (!j) { log('[钓鱼] 收杆接口无响应', 'error'); return false; }
-    if (Number(j.error) !== 0) {
-      // 先查首页状态：可能已收杆成功，只是状态同步延迟
-      const r2 = await pageFetch(CFG.HOMEPAGE + '?rid=' + rid + '&opt=1');
-      const d2 = r2.json && Number(r2.json.error) === 0 ? r2.json.data : null;
-      if (d2 && d2.fishing && Number(d2.fishing.stat) === 0) {
-        state.fishingNow.end = 0;
-        state.lastReelAt = Date.now();
-        log('[钓鱼] 收杆完成（服务端已复位）');
-        return true;
-      }
-      // 1001007 操作失败：服务端状态未就绪，稍等后重试
-      if (Number(j.error) === 1001007 && retriesLeft > 0) {
-        log('[钓鱼] 收杆返回 1001007（状态未就绪），3 秒后重试（剩余 ' + retriesLeft + ' 次）', 'warn');
-        await sleep(3000);
-        return reelIn(retriesLeft - 1);
-      }
-      log('[钓鱼] 收杆失败: error=' + j.error + ' msg=' + j.msg + '（下一轮继续尝试）', 'warn');
-      showToast('⚠️ 收杆失败', 'error=' + j.error + ' ' + (j.msg || ''), 'error');
-      return false;
-    }
-    state.fishingNow.end = 0;
-    state.lastReelAt = Date.now();
-    const fish = (j.data && j.data.fish) || null;
-    const fishNm = fishDisplayName(fish);
-    const wei = fish ? Number(fish.wei) || 0 : 0;
-    let msg = '[钓鱼] 收杆成功';
-    let toastBody = '';
-    if (fish) {
-      stats.fish.count += 1;
-      stats.fish.weight += wei;
-      msg += '：获得' + fishNm + (wei ? (' ' + wei + '斤') : '');
-      toastBody = '获得 ' + fishNm + (wei ? (' ' + wei + '斤') : '');
-    }
-    const awards = (j.data && Array.isArray(j.data.awards)) ? j.data.awards : [];
-    const awardTexts = [];
-    for (const a of awards) {
-      if (a && a.awardName) {
-        msg += '，' + a.awardName + '×' + a.awardNum;
-        awardTexts.push(a.awardName + '×' + a.awardNum);
-      }
-    }
-    if (awardTexts.length) toastBody += (toastBody ? '，' : '') + awardTexts.join('，');
-    saveStats(stats); updateButtons();
-    log(msg, 'success');
-    if (toastBody) showToast('🎣 收杆成功', toastBody, 'success');
-    return true;
-  }
-
   /* ==========================================================================
-   * 图鉴自动领取：我的图鉴(accList) + 本房图鉴(roomAccList) × type1/2 × 每周/永久
-   * 现网抓包确认 takeAcc 参数：ctn&count=1&type&period&accType&fishId&rid
-   * 防封节奏：15 分钟一轮，每轮最多 5 个，间隔 3~6 秒，失败类型本轮记忆跳过
+   * 图鉴自动领取：accList(我的) + roomAccList(本房) × type1/2 × 每周/永久
+   * takeAcc 参数（现网抓包）：ctn&count=1&type&period&accType&fishId&rid
    * ======================================================================== */
   const GUIDE_COMBOS = [
     { url: 'acc', type: 1, period: 1, label: '我的图鉴·类型1·每周' },
@@ -1012,16 +969,14 @@
     { url: 'room', type: 2, period: 0, label: '本房图鉴·类型2·永久' },
   ];
   const GUIDE_MAX_PER_RUN = 5;
-  const guideFailedKeys = new Set(); // 本会话领取失败的类型（避免反复无效请求）
-  const guideSampleLogged = new Set(); // 已输出过条目示例的列表
+  const guideFailedKeys = new Set();
+  const guideSampleLogged = new Set();
 
   function isGuideClaimable(it) {
     if (!it) return false;
     if (it.canTake === 1 || it.canTake === true || it.canGet === 1 || it.canGet === true ||
         it.claimable === 1 || it.claimable === true || it.redDot === 1 || it.hasReward === 1 ||
         it.takeFlag === 1 || it.claimFlag === 1 || it.rewardFlag === 1 || it.isCanTake === 1) return true;
-    // 常见点亮结构：status=1 且带 fishId/accType（现网 roomAccList 样本即如此）。
-    // 领取条件不符时服务端会拒绝，脚本会记入失败集合并跳过，无副作用。
     if (it.fishId && it.accType != null && Number(it.status) === 1) return true;
     return false;
   }
@@ -1032,7 +987,6 @@
     const fishId = it.fishId != null ? it.fishId : it.id;
     const type = it.type != null ? it.type : combo.type;
     const period = it.period != null ? it.period : combo.period;
-    // 现网抓包参数：ctn&count=1&type&period&accType&fishId&rid
     const body = new URLSearchParams({
       ctn: getCcnSync(), count: '1',
       type: String(type), period: String(period),
@@ -1046,7 +1000,6 @@
     }
     const msg = String((j && j.msg) || '无响应');
     if (/已领|重复|不能|失败|不存在|无权|未点亮|条件/.test(msg)) {
-      // 已领过/不满足条件：静默记入失败集合，本轮不再重试该类型
       guideFailedKeys.add(String(accType) + ':' + String(fishId));
     } else {
       log('[图鉴] 领取未成功（' + combo.label + '，' + (it.name || ('fishId=' + fishId)) + '）: ' + msg, 'warn');
@@ -1066,7 +1019,7 @@
       const r = await pageFetch(listUrl + '?rid=' + rid + '&type=' + combo.type + '&period=' + combo.period);
       const d = r.json && Number(r.json.error) === 0 ? r.json.data : null;
       if (!d) {
-        if (r.json && Number(r.json.error) === 1002) return; // 未登录，直接结束本轮
+        if (r.json && Number(r.json.error) === 1002) return;
         continue;
       }
       const list = Array.isArray(d.accList) ? d.accList : (Array.isArray(d.list) ? d.list : []);
@@ -1086,13 +1039,16 @@
         const ok = await claimGuide(it, combo);
         if (ok) claimed += 1;
         else guideFailedKeys.add(key);
-        await sleep(3000 + Math.floor(Math.random() * 3000)); // 防封：领取间隔 3~6 秒
+        await sleep(3000 + Math.floor(Math.random() * 3000));
       }
     }
     if (claimed > 0) log('[图鉴] 本轮共领取 ' + claimed + ' 个图鉴奖励');
     else log('[图鉴] 本轮没有可领取的图鉴奖励（若认为有可领的，请把上方「条目示例」日志发我核对）');
   }
 
+  /* ==========================================================================
+   * 钓鱼主循环
+   * ======================================================================== */
   let fishTimer = 0;
   async function fishingLoop() {
     if (!state.fishingRunning) return;
@@ -1101,7 +1057,6 @@
       else {
         const rid = getRoomId();
         if (!rid) { log('[钓鱼] 未识别到房间号（rid），已暂停', 'warn'); stopFishing(); return; }
-        // 跨窗口互斥：同一房间只允许一个窗口实际执行钓鱼动作
         if (!acquireLock('fish_' + rid)) {
           if (!state.lockWarnedFish) {
             state.lockWarnedFish = true;
@@ -1110,7 +1065,6 @@
           return;
         }
         state.lockWarnedFish = false;
-        // 图鉴自动领取：按固定间隔检查（默认 15 分钟一轮）
         if (state.settings.fishing.guideAuto &&
             Date.now() - state.lastGuideCheck >= (Number(state.settings.fishing.guideIntervalMs) || 15 * 60 * 1000)) {
           state.lastGuideCheck = Date.now();
@@ -1131,19 +1085,15 @@
           await ensureRod(data);
           const f = data.fishing || {};
           const stat = Number(f.stat);
-          // 收杆成功后服务端状态有延迟：12 秒内不再触发收杆，避免重复请求报 1001007
           const reelCooling = Date.now() - state.lastReelAt < 12000;
           if (stat === 2) {
             if (!reelCooling) { log('[钓鱼] 检测到未收杆，立即收杆'); await reelIn(); }
           } else if (stat === 1) {
-            // 到点后略等 1.5 秒再收，避免边界时刻服务端未就绪导致 1001007
             if (!reelCooling && Date.now() >= Number(f.fishEtMs || 0) + 1500) await reelIn();
           } else if (stat === 0) {
-            // 刚抛竿后服务端状态同步需要一点时间：在预计收杆时间前不再重复抛竿
             if (Date.now() < state.fishingNow.end) { /* 等待服务端状态同步 */ }
             else await castFish(data);
           } else if (stat === 20) {
-            // 首次进入/特殊阶段：按“待抛竿”处理，10 秒限一次，失败会输出错误码
             if (Date.now() < state.fishingNow.end) { /* 等待状态同步 */ }
             else if (Date.now() - state.lastCast20At >= 10000) {
               state.lastCast20At = Date.now();
@@ -1170,9 +1120,9 @@
     state.rodTried = false;
     state.buyStopped = false;
     state.buyWarnedOnce = false;
-    state.lastGuideCheck = Date.now(); // 启动后先等一个周期再做首次图鉴检查
+    state.lastGuideCheck = Date.now();
     log('[钓鱼] 自动钓鱼已启动（模式: ' + state.settings.fishing.mode + '）');
-    loadFishNames(); // 异步加载鱼种名称（收杆日志/弹窗显示鱼名用）
+    loadFishNames();
     clearTimeout(fishTimer);
     fishingLoop();
     updateButtons();
@@ -1205,18 +1155,76 @@
     const near = Math.max(first + 10, w - 20);
     return [first, near, w, w + 20, w + 50].map((s) => s * 1000);
   }
+  function jitterOffset(ms) {
+    if (!state.settings.star.jitter) return ms;
+    const k = 0.85 + Math.random() * 0.3;
+    return Math.round(ms * k);
+  }
+
+  function recordStarSuccess(cand, prizes, source) {
+    const s = summarizePrizes(prizes);
+    stats.star.bags += 1;
+    stats.star.coins += s.coins;
+    stats.star.starlight += s.starlight;
+    state.starSessionBags += 1;
+    saveStats(stats); updateButtons();
+    log('[星推荐] ✅ 房间 ' + cand.rid + ' 领取成功' + (source ? '（' + source + '）' : '') +
+        '：金币 ' + s.coins + '，星光棒 ' + s.starlight + (s.total === 0 ? '（空包）' : ''), 'success');
+    markBagDone(cand.rid, cand.bag.id);
+    closeWorker();
+  }
+
+  function handleSnatchResult(resp, cand, firstAttempt) {
+    const j = resp.json;
+    const err = j ? Number(j.error) : -999;
+    const msg = j ? String(j.msg || '') : (resp.error || '网络错误');
+    if (err === 0) {
+      const prizes = (j.data && Array.isArray(j.data.prizeList)) ? j.data.prizeList : [];
+      recordStarSuccess(cand, prizes, '控制页领取');
+      return { kind: 'success' };
+    }
+    if (err === 12006) return { kind: 'notready' };
+    if (err === 12001 || /已派完|已抢完|已结束|已过期/.test(msg)) {
+      if (firstAttempt) recordRiskFirst12001(cand.rid, cand.bag.id);
+      log('[星推荐] 房间 ' + cand.rid + ' 红包已派完(12001)');
+      markBagDone(cand.rid, cand.bag.id);
+      closeWorker();
+      return { kind: 'exhausted' };
+    }
+    if (err === -1 && /上限|次数/.test(msg)) {
+      log('[星推荐] 已达每日领取上限');
+      closeWorker();
+      return { kind: 'limit' };
+    }
+    if (/登录|鉴权|csrf|token|凭证/i.test(msg)) {
+      log('[星推荐] 领取鉴权失败: ' + msg, 'error');
+      closeWorker();
+      return { kind: 'auth' };
+    }
+    log('[星推荐] 未知响应 error=' + err + ' msg=' + msg, 'warn');
+    return { kind: 'unknown' };
+  }
+
+  async function queryBagStatus(cand) {
+    try {
+      const rr = await pageFetch(CFG.ROOMLIST + '?rid=' + cand.rid);
+      const list = (rr.json && Number(rr.json.error) === 0 && rr.json.data && Array.isArray(rr.json.data.redBagList)) ? rr.json.data.redBagList : [];
+      const bag = list.find((b) => b && String(b.id) === String(cand.bag.id) && String(b.code) === String(cand.bag.code));
+      if (!bag) return -1;
+      return Number(bag.status);
+    } catch (e) { return -1; }
+  }
 
   function openWorker(rid) {
     try { closeWorker(); } catch (e) {}
     state.workerRid = String(rid);
     const url = 'https://www.douyu.com/' + rid + '?daf_worker=1';
-    // 优先使用 GM_openInTab（不受弹窗拦截限制），失败再退回 window.open
     if (typeof GM_openInTab === 'function') {
       try {
         const tab = GM_openInTab(url, { active: false, setParent: true });
         if (tab) {
           if (tab && typeof tab.close === 'function') state.workerWin = tab;
-          return true; // 即使拿不到句柄，工作页也会按 CLOSE_SIG 自关
+          return true;
         }
       } catch (e) {}
     }
@@ -1224,7 +1232,7 @@
       state.workerWin = window.open(url, '_blank');
     } catch (e) { state.workerWin = null; }
     if (!state.workerWin) log('[星推荐] 无法打开工作直播间（弹窗被拦截）。工作页依赖关闭信号自关，不影响领取', 'warn');
-    return true; // 关闭依赖 CLOSE_SIG 信号兜底
+    return true;
   }
   function closeWorker() {
     try {
@@ -1236,7 +1244,6 @@
     state.workerRid = null;
   }
 
-  /* 读取工作页的领取结果（双通道：控制页 + 工作页同时尝试，谁先成功算谁） */
   async function readWorkerResult(cand) {
     try {
       const res = GM_getValue(K.CLAIM_RES, null);
@@ -1269,7 +1276,6 @@
   }
 
   async function doSnatch(bag) {
-    // room/list 返回的红包条目本身不含 rid（rid 在响应外层 data.rid），此处必须有防御性兜底
     const rrid = String(bag && (bag.rid != null ? bag.rid : (bag.roomId != null ? bag.roomId : '')) || '');
     if (!rrid || rrid === 'undefined' || !/^\d+$/.test(rrid)) {
       throw new Error('红包缺少有效房间号 rid（rid=' + rrid + '），已跳过本次领取');
@@ -1312,10 +1318,9 @@
           .filter((b) => !state.starDoneBags.has(crid + ':' + b.id));
         for (const b of bags) {
           const s = summarizePrizes(b.prizeList);
-          // 关键：把房间号补进红包对象（room/list 的条目本身不带 rid，领取接口必须传）
           ranked.push({ rid: crid, anchor: d.anchorName || ('房间' + crid), bag: Object.assign({}, b, { rid: crid }), coins: s.coins, starlight: s.starlight, total: s.total, waitSec: Number(b.waitSec) || 90 });
         }
-      } catch (e) { /* 单个候选查询失败不影响整体 */ }
+      } catch (e) {}
       await sleep(200);
     }
     if (!ranked.length) { log('[星推荐] 探测 ' + limit + ' 个候选后没有可领取的新红包'); return null; }
@@ -1332,82 +1337,17 @@
     return Math.max(0, resetUtc - 8 * 60 * 60 * 1000 - now.getTime());
   }
 
-  function jitterOffset(ms) {
-    if (!state.settings.star.jitter) return ms;
-    const k = 0.85 + Math.random() * 0.3; // ±15% 随机抖动，避免每次都在固定秒数请求
-    return Math.round(ms * k);
-  }
-
-  /* 记录一次成功领取（控制页或工作页通道共用） */
-  function recordStarSuccess(cand, prizes, source) {
-    const s = summarizePrizes(prizes);
-    stats.star.bags += 1;
-    stats.star.coins += s.coins;
-    stats.star.starlight += s.starlight;
-    state.starSessionBags += 1;
-    saveStats(stats); updateButtons();
-    log('[星推荐] ✅ 房间 ' + cand.rid + ' 领取成功' + (source ? '（' + source + '）' : '') +
-        '：金币 ' + s.coins + '，星光棒 ' + s.starlight + (s.total === 0 ? '（空包）' : ''), 'success');
-    markBagDone(cand.rid, cand.bag.id);
-    closeWorker();
-  }
-
-  /* 处理一次 snatch 响应：返回 {kind}。kind: success/notready/exhausted/limit/auth/unknown */
-  function handleSnatchResult(resp, cand, firstAttempt) {
-    const j = resp.json;
-    const err = j ? Number(j.error) : -999;
-    const msg = j ? String(j.msg || '') : (resp.error || '网络错误');
-    if (err === 0) {
-      const prizes = (j.data && Array.isArray(j.data.prizeList)) ? j.data.prizeList : [];
-      recordStarSuccess(cand, prizes, '控制页领取');
-      return { kind: 'success' };
-    }
-    if (err === 12006) return { kind: 'notready' };
-    if (err === 12001 || /已派完|已抢完|已结束|已过期/.test(msg)) {
-      if (firstAttempt) recordRiskFirst12001(cand.rid, cand.bag.id);
-      log('[星推荐] 房间 ' + cand.rid + ' 红包已派完(12001)');
-      markBagDone(cand.rid, cand.bag.id);
-      closeWorker();
-      return { kind: 'exhausted' };
-    }
-    if (err === -1 && /上限|次数/.test(msg)) {
-      log('[星推荐] 已达每日领取上限');
-      closeWorker();
-      return { kind: 'limit' };
-    }
-    if (/登录|鉴权|csrf|token|凭证/i.test(msg)) {
-      log('[星推荐] 领取鉴权失败: ' + msg, 'error');
-      closeWorker();
-      return { kind: 'auth' };
-    }
-    log('[星推荐] 未知响应 error=' + err + ' msg=' + msg, 'warn');
-    return { kind: 'unknown' };
-  }
-
-  /* 查询目标红包当前状态（自适应阶段用）：0=进行中 3=已结束 -1=查不到 */
-  async function queryBagStatus(cand) {
-    try {
-      const rr = await pageFetch(CFG.ROOMLIST + '?rid=' + cand.rid);
-      const list = (rr.json && Number(rr.json.error) === 0 && rr.json.data && Array.isArray(rr.json.data.redBagList)) ? rr.json.data.redBagList : [];
-      const bag = list.find((b) => b && String(b.id) === String(cand.bag.id) && String(b.code) === String(cand.bag.code));
-      if (!bag) return -1;
-      return Number(bag.status);
-    } catch (e) { return -1; }
-  }
-
   async function processRoom(cand) {
     state.starRecentRooms.set(cand.rid, Date.now());
     log('[星推荐] 跳转直播间 ' + cand.rid + '（' + cand.anchor + '），等待红包开放领取（倒计时 ' + cand.waitSec + ' 秒）');
     const opened = openWorker(cand.rid);
     if (!opened) return 'fail';
     const openedAt = Date.now();
-    // 把领取指令下发给工作页，工作页将按自己的时间表同步尝试（双通道提高成功率）
     try {
       GM_setValue(K.CLAIM_CMD, { rid: cand.rid, id: cand.bag.id, code: cand.bag.code, waitSec: cand.waitSec, openedAt: openedAt });
     } catch (e) {}
     await sleep(state.settings.star.prewarmMs || 4000);
 
-    // 1) 按 waitSec 时间表做首批尝试（带随机抖动）
     const offsets = snatchOffsets(cand.waitSec)
       .slice(0, Math.max(1, Number(state.settings.star.maxAttempts) || 5))
       .map(jitterOffset);
@@ -1439,8 +1379,6 @@
       firstAttempt = false;
     }
 
-    // 2) 自适应阶段：倒计时不固定（可能好几分钟）。若前面全是 12006，
-    //    周期性先查 room/list 状态再尝试领取，直到成功 / 派完 / 上限 / 超时
     if (notReady >= 1) {
       log('[星推荐] 房间 ' + cand.rid + ' 倒计时较长，进入自适应等待（每 ' + Math.round((state.settings.star.adaptivePollMs || 15000) / 1000) + ' 秒检查一次，直到可领或结束）');
       const hardDeadline = openedAt + Math.max(cand.waitSec * 1000 + 10 * 60 * 1000, 40 * 60 * 1000);
@@ -1476,7 +1414,6 @@
   async function starLoop() {
     if (!state.starRunning) return;
     try {
-      // 跨窗口互斥：星推荐只允许一个窗口运行
       if (!acquireLock('star')) {
         if (!state.lockWarnedStar) {
           state.lockWarnedStar = true;
@@ -1508,7 +1445,6 @@
           log('[星推荐] 鉴权失败，已停止。请确认登录状态后重新开启', 'error');
           state.starRunning = false;
         } else {
-          // 单次模式 / 批次上限 / 每日上限检查
           const cfg = state.settings.star;
           let stopNow = state.starOneShot && (res === 'success' || res === 'exhausted' || res === 'fail');
           if (res === 'success' && cfg.bagsPerRun > 0 && state.starSessionBags >= cfg.bagsPerRun) {
@@ -1550,7 +1486,6 @@
     updateButtons();
   }
 
-  /* 单次模式：只跑当前/下一个红包，领完或确认结束后自动停止（偶尔开一下更安全） */
   function startStarOnce() {
     if (state.starRunning) { log('[星推荐] 任务运行中，先点“停止”再试', 'warn'); return; }
     if (!isTopWindow()) { log('[星推荐] 星推荐控制需在直播间顶层页面运行', 'warn'); return; }
@@ -1624,10 +1559,6 @@
     return n;
   }
 
-  /* ==========================================================================
-   * 左下角关键信息弹窗（参考 DouyuEx）：右上 X 关闭，底部 3 秒进度条，自动关闭
-   * 仅用于关键事件：收杆成功（鱼名/斤数/奖励）、重要报错
-   * ======================================================================== */
   function showToast(title, body, type) {
     try {
       if (!document.body) return;
@@ -1652,7 +1583,6 @@
       if (x) x.addEventListener('click', close);
       wrap.appendChild(box);
       while (wrap.children.length > 4) wrap.removeChild(wrap.firstChild);
-      // 3 秒进度条：从满到 0
       if (bar) {
         bar.style.transform = 'scaleX(1)';
         requestAnimationFrame(() => {
@@ -1665,54 +1595,74 @@
   }
 
   /* ==========================================================================
-   * 直播间礼物栏入口图标（乱炖锅造型）：点击打开/收起插件面板
+   * 礼物栏入口图标（乱炖锅 logo）：背包上方、礼物栏右侧最右端
    * ======================================================================== */
-  function potSvg() {
-    return '<svg viewBox="0 0 48 48" width="30" height="30" xmlns="http://www.w3.org/2000/svg">' +
-      '<ellipse cx="24" cy="19.5" rx="15" ry="3.4" fill="#4b5563"></ellipse>' +
-      '<path d="M9.5 20.5h29l-3 14.6c-.5 2.4-2.6 4.1-5.1 4.1H17.6c-2.5 0-4.6-1.7-5.1-4.1l-3-14.6z" fill="#6b7280"></path>' +
-      '<path d="M12.2 25h23.6l-.9 4.4H13.1L12.2 25z" fill="#9ca3af" opacity=".55"></path>' +
-      '<rect x="3" y="18.2" width="6.4" height="4.2" rx="2.1" fill="#4b5563"></rect>' +
-      '<rect x="38.6" y="18.2" width="6.4" height="4.2" rx="2.1" fill="#4b5563"></rect>' +
-      '<path d="M16 14.6c1.7-1.9.4-3.8 0-5.2" stroke="#e5e7eb" stroke-width="1.6" fill="none" stroke-linecap="round" opacity=".85"></path>' +
-      '<path d="M24 13.4c1.7-1.9.4-3.8 0-5.2" stroke="#e5e7eb" stroke-width="1.6" fill="none" stroke-linecap="round" opacity=".85"></path>' +
-      '<path d="M32 14.6c1.7-1.9.4-3.8 0-5.2" stroke="#e5e7eb" stroke-width="1.6" fill="none" stroke-linecap="round" opacity=".85"></path>' +
-      '<circle cx="18.6" cy="30.5" r="1.5" fill="#111827"></circle>' +
-      '<circle cx="29.4" cy="30.5" r="1.5" fill="#111827"></circle>' +
-      '<path d="M20.4 34c1.9 1.9 5.3 1.9 7.2 0" stroke="#111827" stroke-width="1.5" fill="none" stroke-linecap="round"></path>' +
-      '</svg>';
-  }
+  const LOGO_B64 = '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';
+  const LOGO_URI = 'data:image/png;base64,' + LOGO_B64;
 
-  function injectEntryIcon() {
+  function findBackpackButton() {
+    let bp = null;
     try {
-      if (!document.body) return;
-      if (document.getElementById('daf-entry-icon')) return;
-      let anchor = null;
-      const nodes = document.querySelectorAll('div,span,button,a,li');
+      const nodes = document.querySelectorAll('div,span,button,a');
       for (const n of nodes) {
         const t = (n.textContent || '').trim();
-        if (t === '背包') { anchor = n; break; }
+        if (t === '背包') { bp = n; break; }
       }
+    } catch (e) {}
+    return bp;
+  }
+
+  function positionEntryIcon(icon) {
+    try {
+      const bp = findBackpackButton();
+      if (bp) {
+        const r = bp.getBoundingClientRect();
+        if (r && r.width > 0) {
+          icon.style.left = Math.round(r.right - 38) + 'px';
+          icon.style.top = Math.round(r.top - 44) + 'px';
+          icon.style.right = 'auto';
+          icon.style.bottom = 'auto';
+          return;
+        }
+      }
+      icon.style.left = 'auto';
+      icon.style.top = 'auto';
+      icon.style.right = '150px';
+      icon.style.bottom = '92px';
+    } catch (e) {}
+  }
+
+  function ensureEntryIcon() {
+    try {
+      if (!document.body) return;
+      const existing = document.getElementById('daf-entry-icon');
+      if (existing) { positionEntryIcon(existing); return; }
       const icon = document.createElement('div');
       icon.id = 'daf-entry-icon';
       icon.className = 'daf-entry-icon';
       icon.title = 'bangbang-auto（乱炖锅）';
-      icon.innerHTML = potSvg();
-      icon.addEventListener('click', (ev) => {
-        try { ev.stopPropagation(); ev.preventDefault(); } catch (e) {}
-        togglePanelVisible();
-      });
-      if (anchor && anchor.parentElement) {
-        anchor.parentElement.insertBefore(icon, anchor.nextSibling);
-      } else {
-        icon.classList.add('fixed');
-        document.body.appendChild(icon);
-      }
+      icon.innerHTML = '<img src="' + LOGO_URI + '" alt="bangbang-auto">';
+      const open = (ev) => {
+        try { ev.preventDefault(); ev.stopPropagation(); } catch (e) {}
+        try { log('[入口] 点击图标'); } catch (e) {}
+        forceTogglePanel();
+      };
+      icon.addEventListener('click', open);
+      icon.addEventListener('mousedown', (ev) => { try { ev.stopPropagation(); } catch (e) {} });
+      document.body.appendChild(icon);
+      positionEntryIcon(icon);
     } catch (e) {}
   }
 
-  function togglePanelVisible() {
-    state.settings.panelOpen = !state.settings.panelOpen;
+  function isPanelVisible() {
+    try {
+      return !!(panel && panel.style.display !== 'none');
+    } catch (e) { return false; }
+  }
+  function forceTogglePanel() {
+    if (!panel) buildPanel();
+    const vis = isPanelVisible();
+    state.settings.panelOpen = !vis;
     saveSettings(state.settings);
     applyPanelVisibility();
   }
@@ -1722,7 +1672,6 @@
   }
 
   let panel = null;
-  /* 面板拖动：按住标题栏拖动，位置保存到本地，下次打开恢复 */
   function makePanelDraggable() {
     if (!panel) return;
     const head = panel.querySelector('.daf-head');
@@ -1778,12 +1727,12 @@
       '</div>' +
       '<div class="daf-body">' +
       '<div class="daf-view" data-view="fish">' +
-        '<p class="daf-tip">直接在当前直播间窗口自动钓鱼（无需另开钓鱼页）：自动抛竿、到点收杆，并自动选择鱼竿/鱼饵。首次使用请到钓鱼页手动设置一次鱼饵/鱼竿（建议开启抓包学习）。</p>' +
+        '<p class="daf-tip">直接在当前直播间窗口自动钓鱼（无需另开钓鱼页）：自动抛竿、到点收杆，并自动选择鱼竿/鱼饵。</p>' +
         '<div class="daf-row"><button id="dafFishBtn" class="daf-btn">启动自动钓鱼</button></div>' +
         '<div class="daf-row"><button id="dafGuideBtn" class="daf-btn ghost">立即检查图鉴并领取</button>' +
           '<button id="dafBuyBaitBtn" class="daf-btn ghost">立即购买中级鱼饵</button></div>' +
         '<div class="daf-tip">· 图鉴奖励每 15 分钟自动检查（需在设置开启「图鉴自动领取」）；本按钮立即手动检查。<br>' +
-        '· 买鱼饵按钮会购买「好运鱼钩」（1 个 = 100 中级鱼饵）并自动切换使用，无需先启动钓鱼。</div>' +
+        '· 买鱼饵按钮会购买「好运鱼钩」（1 个 = 100 中级鱼饵）并自动切换使用。</div>' +
         '<div class="daf-row"><label>模式</label><select id="dafFishMode">' +
           '<option value="all">全天自动</option>' +
           '<option value="contest">仅钓鱼大赛时段</option>' +
@@ -1917,7 +1866,7 @@
     s.star.bagsPerRun = Math.min(500, Math.max(0, Number(panel.querySelector('#dafBagsPerRun').value) || 0));
     s.star.dailyBagCap = Math.min(500, Math.max(0, Number(panel.querySelector('#dafDailyBagCap').value) || 0));
     s.star.jitter = panel.querySelector('#dafJitter').checked;
-    if (s.fishing.autoBuyBait) state.buyStopped = false; // 重新开启时重置“已停止购买”状态
+    if (s.fishing.autoBuyBait) state.buyStopped = false;
     saveSettings(s);
     log('[设置] 已保存');
   }
@@ -1968,9 +1917,9 @@
     '.daf-log{font-size:11px;max-height:40vh;overflow:auto}' +
     '.daf-logline{padding:3px 0;border-bottom:1px dashed #2c313c;word-break:break-all}' +
     '.daf-logline.success{color:#67c23a}.daf-logline.error{color:#f56c6c}.daf-logline.warn{color:#e6a23c}' +
-    '.daf-entry-icon{width:34px;height:34px;box-sizing:border-box;display:inline-flex;align-items:center;justify-content:center;border-radius:50%;background:rgba(255,120,0,.14);border:1px solid rgba(255,120,0,.55);cursor:pointer;transition:transform .15s ease,background .15s ease;vertical-align:middle;margin-left:6px}' +
-    '.daf-entry-icon:hover{transform:scale(1.12);background:rgba(255,120,0,.3)}' +
-    '.daf-entry-icon.fixed{position:fixed;right:150px;bottom:34px;z-index:2147482999;background:#20242e;border-color:#ff7800;box-shadow:0 4px 16px rgba(0,0,0,.5)}' +
+    '.daf-entry-icon{position:fixed;width:34px;height:34px;z-index:2147483000;cursor:pointer;display:flex;align-items:center;justify-content:center;background:transparent;border:none;border-radius:0;padding:0;transition:transform .15s ease;pointer-events:auto}' +
+    '.daf-entry-icon:hover{transform:scale(1.12)}' +
+    '.daf-entry-icon img{width:34px;height:34px;display:block;pointer-events:none;user-select:none;-webkit-user-drag:none}' +
     '.daf-toast-wrap{position:fixed;left:16px;bottom:150px;z-index:2147483001;display:flex;flex-direction:column;gap:8px;width:300px;pointer-events:none}' +
     '.daf-toast{pointer-events:auto;position:relative;overflow:hidden;background:rgba(23,26,33,.95);color:#e8e8e8;border-left:3px solid #67c23a;border-radius:8px;box-shadow:0 6px 20px rgba(0,0,0,.45);padding:8px 10px 8px;font:12px/1.5 "Microsoft YaHei",sans-serif}' +
     '.daf-toast.error{border-left-color:#f56c6c}.daf-toast.warn{border-left-color:#e6a23c}' +
@@ -1984,14 +1933,13 @@
   );
 
   /* ==========================================================================
-   * 工作标签页安全自关（防止控制页关闭后残留）
+   * 工作标签页安全自关 + 视频暂停 + 双通道领取
    * ======================================================================== */
   function initWorkerSafety() {
     const myRid = getRoomId();
     const started = Date.now();
     const MAX_LIFE = 20 * 60 * 1000;
 
-    // 工作直播间：自动暂停视频播放（省资源，不影响服务端领取上下文）
     const pauseAll = () => {
       try {
         const vids = document.querySelectorAll('video');
@@ -2012,7 +1960,6 @@
     setTimeout(() => { try { clearInterval(pv); } catch (e) {} }, 10 * 60 * 1000);
     pauseAll();
 
-    // 工作页领取通道：执行控制页下发的领取指令（与控制页双通道，谁先成功算谁，提高领取成功率）
     let workerClaimBusy = false;
     const claimLoop = async () => {
       if (workerClaimBusy) return;
@@ -2021,7 +1968,6 @@
       if (!cmd || String(cmd.rid) !== myRid) return;
       workerClaimBusy = true;
       try {
-        // 工作页比控制页稍早尝试（×0.8），最多 3 次、间隔 ≥10 秒
         const offs = snatchOffsets(Number(cmd.waitSec) || 90).slice(0, 3).map((ms) => Math.round(ms * 0.8));
         const openedAt = Number(cmd.openedAt) || Date.now();
         let last = 0;
@@ -2030,7 +1976,7 @@
           while (Date.now() < target) {
             let sig = null;
             try { sig = GM_getValue(K.CLOSE_SIG, null); } catch (e) {}
-            if (sig && String(sig.rid) === myRid) return; // 已被控制页关闭
+            if (sig && String(sig.rid) === myRid) return;
             await sleep(1000);
           }
           last = Date.now();
@@ -2060,7 +2006,6 @@
 
     const tryClose = () => {
       try { window.close(); } catch (e) {}
-      // 浏览器可能拒绝 window.close()（扩展打开的后台页），兜底跳空白页释放直播间资源
       setTimeout(() => {
         try {
           if (!window.closed && document.visibilityState !== undefined) location.replace('about:blank');
@@ -2105,14 +2050,12 @@
       initWorkerSafety();
       return;
     }
-    // 钓鱼页：只保留抓包学习与商城商品采集（不显示面板、不自动钓鱼），所有操作都在直播间窗口完成
     if (isFishPage()) {
       installCaptureHook();
       scrapeShopItems();
       setInterval(scrapeShopItems, 3000);
       return;
     }
-    // 仅在直播间顶层页面运行；其他页面（个人中心等）不初始化
     if (!isTopWindow()) return;
     installCaptureHook();
     registerMenus();
@@ -2120,11 +2063,10 @@
     updateButtons();
     log('bangbang-auto 已加载。直播间自动钓鱼：' + (state.settings.fishing.autoStartOnRoom ? '是' : '否') +
         '；建议先用「验证数据抓取」按钮做一次自检');
-    injectEntryIcon();
-    // 页面重绘可能清掉入口图标：低频补回（getElementById 开销极小）
-    setInterval(injectEntryIcon, 5000);
+    ensureEntryIcon();
+    setInterval(ensureEntryIcon, 2000);
+    try { window.addEventListener('resize', ensureEntryIcon); } catch (e) {}
     if (state.settings.fishing.autoStartOnRoom) {
-      // 等真实房间号解析出来再启动（靓号房间可能延迟几秒）
       let tries = 0;
       const t = setInterval(() => {
         tries += 1;
