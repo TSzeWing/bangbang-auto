@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         邦邦的乱炖锅
 // @namespace    local.bangbang.auto
-// @version      0.5.6
+// @version      0.5.7
 // @description  1) 斗鱼粉丝钓鱼：直播间窗口自动抛竿/收杆（收杆失败自动重试），自动选择鱼竿/鱼饵，可选自动购买中级鱼饵（鱼翅不足自动停止），可选自动领取本房图鉴/我的图鉴奖励（陪伴印章）；2) 全民星推荐：自动寻找有金币的直播间，跳转挂机（仅工作页自动暂停视频，不影响你正在看的直播间）并按服务端时机自适应领取红包，领完自动关闭直播间。保守节奏防封：单工作页、请求间隔≥10秒、随机抖动、可单次领取。
 // @author       local
 // @license      MIT
@@ -441,6 +441,7 @@
     fishNames: {},
     lastReelAt: 0,
     lastCast20At: 0,
+    bootAt: 0,
   };
 
   /* 今日已购买鱼饵次数（按天持久化） */
@@ -1046,7 +1047,8 @@
     }
     if (claimed > 0) {
       log('[图鉴] 本轮共领取 ' + claimed + ' 个图鉴奖励', 'success');
-      showToast('🎁 图鉴领取完成', '本轮共领取 ' + claimed + ' 个图鉴奖励', 'success');
+      log('[图鉴] 已触发完成弹窗', 'info');
+      showToast('🎁 图鉴领取完成', '本轮共领取 ' + claimed + ' 个图鉴奖励', 'success', 5000);
     } else {
       log('[图鉴] 本轮没有可领取的图鉴奖励（若认为有可领的，请把上方「条目示例」日志发我核对）');
     }
@@ -1578,15 +1580,27 @@
     return n;
   }
 
-  function showToast(title, body, type) {
+  function showToast(title, body, type, durationMs) {
     try {
       if (!document.body) return;
+      durationMs = Math.min(Math.max(Number(durationMs) || 3000, 1500), 10000);
       let wrap = document.getElementById('daf-toast-wrap');
       if (!wrap) {
         wrap = document.createElement('div');
         wrap.id = 'daf-toast-wrap';
         wrap.className = 'daf-toast-wrap';
         document.body.appendChild(wrap);
+        // 全屏切换时把弹窗容器挂到全屏元素上，保证始终可见（参考斗鱼助手）
+        const fixFullscreen = () => {
+          try {
+            const host = document.fullscreenElement || document.webkitFullscreenElement || document.body;
+            if (host && wrap && wrap.parentElement !== host) host.appendChild(wrap);
+          } catch (e) {}
+        };
+        try {
+          document.addEventListener('fullscreenchange', fixFullscreen);
+          document.addEventListener('webkitfullscreenchange', fixFullscreen);
+        } catch (e) {}
       }
       const box = document.createElement('div');
       box.className = 'daf-toast ' + (type || 'success');
@@ -1605,11 +1619,11 @@
       if (bar) {
         bar.style.transform = 'scaleX(1)';
         requestAnimationFrame(() => {
-          bar.style.transition = 'transform 3s linear';
+          bar.style.transition = 'transform ' + durationMs + 'ms linear';
           bar.style.transform = 'scaleX(0)';
         });
       }
-      setTimeout(close, 3000);
+      setTimeout(close, durationMs);
     } catch (e) {}
   }
 
@@ -1655,22 +1669,28 @@
   }
 
   /* 候选容器（按 DouyuEx / 斗鱼助手 源码中的真实选择器）：
-   * 1) .ToolbarGiftArea-container —— 礼物栏容器（礼物图标行），追加到末尾 = 礼物栏最右端、背包上方
+   * 与斗鱼助手一致：容器渲染完成（礼物容器已有子元素）后才注入，避免刷新时图标闪现到错误位置
+   * 1) .ToolbarGiftArea-container —— 礼物栏容器（需已有礼物子元素），追加到末尾 = 礼物栏最右端、背包上方
    * 2) .PlayerToolbar-ContentCell .PlayerToolbar-Wealth —— 底部工具栏“角币/背包”所在单元格之前（DouyuEx 主图标位置）
    * 3) .ex-panel__wrap —— DouyuEx 工具条（若安装了 DouyuEx，图标与其并排）
    * 4) 礼物名称文字命中的行容器（兜底）
    */
   function findIconCandidates() {
     const list = [];
-    const addSelector = (sel, mode) => {
-      try {
-        const el = document.querySelector(sel);
-        if (el && isVisibleEl(el)) list.push({ el: el, mode: mode || 'append' });
-      } catch (e) {}
-    };
-    addSelector('.ToolbarGiftArea-container', 'append');
-    addSelector('.PlayerToolbar-ContentCell .PlayerToolbar-Wealth', 'before');
-    addSelector('.ex-panel__wrap', 'append');
+    try {
+      const gift = document.querySelector('.ToolbarGiftArea-container');
+      if (gift && isVisibleEl(gift) && typeof gift.querySelector === 'function' && gift.querySelector('*')) {
+        list.push({ el: gift, mode: 'append' });
+      }
+    } catch (e) {}
+    try {
+      const wealth = document.querySelector('.PlayerToolbar-ContentCell .PlayerToolbar-Wealth');
+      if (wealth && isVisibleEl(wealth)) list.push({ el: wealth, mode: 'before' });
+    } catch (e) {}
+    try {
+      const dock = document.querySelector('.ex-panel__wrap');
+      if (dock && isVisibleEl(dock)) list.push({ el: dock, mode: 'append' });
+    } catch (e) {}
     try {
       const row = findGiftRow();
       if (row) list.push({ el: row, mode: 'append' });
@@ -1716,6 +1736,8 @@
         if (isVisibleEl(icon)) { placed = true; break; }
       }
       if (!placed) {
+        // 等礼物栏/工具栏渲染完成后再放（与斗鱼助手/DouyuEx 行为一致）；超过 20 秒仍未就绪才用右下角浮动兜底
+        if (Date.now() - (state.bootAt || Date.now()) < 20000) return;
         if (!icon) icon = buildEntryIcon();
         if (!isVisibleEl(icon) || icon.parentElement !== document.body) {
           document.body.appendChild(icon);
@@ -2164,6 +2186,7 @@
       initWorkerSafety();
       return;
     }
+    state.bootAt = Date.now();
     if (isFishPage()) {
       installCaptureHook();
       scrapeShopItems();
