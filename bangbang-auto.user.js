@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         bangbang-auto
 // @namespace    local.bangbang.auto
-// @version      0.5.2
+// @version      0.5.4
 // @description  1) 斗鱼粉丝钓鱼：直播间窗口自动抛竿/收杆（收杆失败自动重试），自动选择鱼竿/鱼饵，可选自动购买中级鱼饵（鱼翅不足自动停止），可选自动领取本房图鉴/我的图鉴奖励（陪伴印章）；2) 全民星推荐：自动寻找有金币的直播间，跳转挂机（仅工作页自动暂停视频，不影响你正在看的直播间）并按服务端时机自适应领取红包，领完自动关闭直播间。保守节奏防封：单工作页、请求间隔≥10秒、随机抖动、可单次领取。
 // @author       local
 // @license      MIT
@@ -1601,31 +1601,61 @@
 
   const GIFT_NAMES = ['宠粉飞机', '雪夜列车', '弱鸡', '心动速递', '赞', '表白气球', '幸运星'];
 
-  /* 找“真正嵌入”的容器：
-   * 1) DouyuEx 的 Dock 容器 .ex-panel__wrap（与它的图标并排，和 DouyuEx 位置一致）
-   * 2) 礼物图标所在的行容器（包含多个礼物名称的父节点），追加到行尾即“礼物栏右侧”
-   */
-  function findEmbedTarget() {
+  function isVisibleEl(el) {
     try {
-      const dock = document.querySelector('.ex-panel__wrap');
-      if (dock) return dock;
-    } catch (e) {}
+      if (!el || typeof el.getBoundingClientRect !== 'function') return false;
+      const r = el.getBoundingClientRect();
+      return r.width > 0 && r.height > 0;
+    } catch (e) { return false; }
+  }
+
+  /* 找礼物图标行：礼物名称文字可能和价格连在一起（如“宠粉飞机100 鱼翅”），
+   * 因此用“包含”匹配，并向上找到同时包含≥2个礼物名的可见容器 */
+  function findGiftRow() {
     try {
+      const names = GIFT_NAMES;
       const nodes = document.querySelectorAll('div,span,li,a');
       for (const n of nodes) {
         const t = (n.textContent || '').trim();
-        if (GIFT_NAMES.indexOf(t) === -1) continue;
+        if (!t || t.length > 40) continue;
+        let hit = false;
+        for (const nm of names) { if (t.indexOf(nm) !== -1) { hit = true; break; } }
+        if (!hit) continue;
         let p = n.parentElement;
-        for (let i = 0; i < 4 && p; i++) {
+        for (let i = 0; i < 5 && p; i++) {
           const txt = p.textContent || '';
           let hits = 0;
-          for (const nm of GIFT_NAMES) if (txt.indexOf(nm) !== -1) hits++;
-          if (hits >= 2) return p;
+          for (const nm of names) if (txt.indexOf(nm) !== -1) hits++;
+          if (hits >= 2 && isVisibleEl(p)) return p;
           p = p.parentElement;
         }
       }
     } catch (e) {}
     return null;
+  }
+
+  /* 候选容器（按 DouyuEx / 斗鱼助手 源码中的真实选择器）：
+   * 1) .ToolbarGiftArea-container —— 礼物栏容器（礼物图标行），追加到末尾 = 礼物栏最右端、背包上方
+   * 2) .PlayerToolbar-ContentCell .PlayerToolbar-Wealth —— 底部工具栏“角币/背包”所在单元格之前（DouyuEx 主图标位置）
+   * 3) .ex-panel__wrap —— DouyuEx 工具条（若安装了 DouyuEx，图标与其并排）
+   * 4) 礼物名称文字命中的行容器（兜底）
+   */
+  function findIconCandidates() {
+    const list = [];
+    const addSelector = (sel, mode) => {
+      try {
+        const el = document.querySelector(sel);
+        if (el && isVisibleEl(el)) list.push({ el: el, mode: mode || 'append' });
+      } catch (e) {}
+    };
+    addSelector('.ToolbarGiftArea-container', 'append');
+    addSelector('.PlayerToolbar-ContentCell .PlayerToolbar-Wealth', 'before');
+    addSelector('.ex-panel__wrap', 'append');
+    try {
+      const row = findGiftRow();
+      if (row) list.push({ el: row, mode: 'append' });
+    } catch (e) {}
+    return list;
   }
 
   function buildEntryIcon() {
@@ -1648,17 +1678,60 @@
     try {
       if (!document.body) return;
       let icon = document.getElementById('daf-entry-icon');
-      const target = findEmbedTarget();
-      if (target) {
+      const cands = findIconCandidates();
+      let placed = false;
+      for (const c of cands) {
         if (!icon) icon = buildEntryIcon();
-        if (icon.parentElement !== target) target.appendChild(icon);
+        if (c.mode === 'before') {
+          if (icon.parentElement !== c.el.parentElement || icon.nextSibling !== c.el) {
+            c.el.parentElement.insertBefore(icon, c.el);
+          }
+        } else {
+          if (icon.parentElement !== c.el) c.el.appendChild(icon);
+        }
         icon.classList.remove('floating');
-      } else if (!icon) {
-        icon = buildEntryIcon();
-        icon.classList.add('floating');
-        document.body.appendChild(icon);
+        if (isVisibleEl(icon)) { placed = true; break; }
+      }
+      if (!placed) {
+        if (!icon) icon = buildEntryIcon();
+        if (!isVisibleEl(icon) || icon.parentElement !== document.body) {
+          document.body.appendChild(icon);
+          icon.classList.add('floating');
+        }
       }
     } catch (e) {}
+  }
+
+  /* 诊断：把候选容器与图标的位置/尺寸打到日志，便于定位真实 DOM */
+  function diagnoseEntryIcon() {
+    log('[诊断] 图标位置检查…');
+    const push = (label, el) => {
+      if (!el) { log('[诊断] ' + label + '：不存在', 'warn'); return; }
+      const r = el.getBoundingClientRect();
+      const cls = String(el.className || '').slice(0, 70);
+      log('[诊断] ' + label + '：' + Math.round(r.width) + 'x' + Math.round(r.height) +
+          ' @' + Math.round(r.left) + ',' + Math.round(r.top) + ' class=' + cls);
+    };
+    try {
+      push('礼物栏(.ToolbarGiftArea-container)', document.querySelector('.ToolbarGiftArea-container'));
+      push('工具栏单元格(.PlayerToolbar-ContentCell)', document.querySelector('.PlayerToolbar-ContentCell'));
+      push('财富区(.PlayerToolbar-Wealth)', document.querySelector('.PlayerToolbar-ContentCell .PlayerToolbar-Wealth'));
+      push('背包(#js-backpack-enter)', document.querySelector('#js-backpack-enter, .BackpackButton'));
+      push('DouyuEx工具条(.ex-panel__wrap)', document.querySelector('.ex-panel__wrap'));
+      push('入口图标', document.getElementById('daf-entry-icon'));
+      const names = GIFT_NAMES;
+      let hits = 0;
+      for (const n of document.querySelectorAll('div,span,li,a')) {
+        const t = (n.textContent || '').trim();
+        if (!t || t.length > 40) continue;
+        if (!names.some((nm) => t.indexOf(nm) !== -1)) continue;
+        hits += 1;
+        const r = n.getBoundingClientRect();
+        log('[诊断] 礼物命中: ' + t.slice(0, 14) + ' ' + Math.round(r.width) + 'x' + Math.round(r.height));
+        if (hits >= 3) break;
+      }
+      if (!hits) log('[诊断] 没有匹配到任何礼物名称文字', 'warn');
+    } catch (e) { log('[诊断] 异常: ' + (e && e.message), 'error'); }
   }
 
   function isPanelVisible() {
@@ -1768,6 +1841,8 @@
         '<div class="daf-row"><label>抓包记录</label><button id="dafCaptureView" class="daf-btn ghost">查看抓包记录</button>' +
           '<button id="dafCaptureClear" class="daf-btn ghost">清空</button>' +
           '<span class="daf-hint">查看手动操作是否被记录、以及已学习到的接口模板</span></div>' +
+        '<div class="daf-row"><label>图标位置诊断</label><button id="dafDiagBtn" class="daf-btn ghost">诊断图标位置</button>' +
+          '<span class="daf-hint">点击后查看日志：会列出礼物行/Dock 容器与图标的位置尺寸</span></div>' +
         '<div class="daf-row"><label>直播间自动钓鱼</label><input type="checkbox" id="dafAutoRoomFish">' +
           '<span class="daf-hint">进入直播间即自动钓鱼（面板只在直播间显示）</span></div>' +
         '<div class="daf-row"><label>图鉴自动领取</label><input type="checkbox" id="dafGuideAuto">' +
@@ -1822,6 +1897,7 @@
     panel.querySelector('#dafSave').addEventListener('click', saveSettingsFromUI);
     panel.querySelector('#dafCaptureView').addEventListener('click', viewCaptures);
     panel.querySelector('#dafCaptureClear').addEventListener('click', clearCaptures);
+    panel.querySelector('#dafDiagBtn').addEventListener('click', diagnoseEntryIcon);
     panel.querySelector('#dafFishMode').addEventListener('change', () => { state.settings.fishing.mode = panel.querySelector('#dafFishMode').value; saveSettings(state.settings); });
     panel.querySelector('#dafRodPref').addEventListener('change', () => { state.settings.fishing.rodPref = panel.querySelector('#dafRodPref').value; saveSettings(state.settings); });
     panel.querySelector('#dafBaitPref').addEventListener('change', () => { state.settings.fishing.baitPref = panel.querySelector('#dafBaitPref').value; saveSettings(state.settings); });
@@ -1928,7 +2004,7 @@
     '.daf-entry-icon.floating{position:fixed;right:150px;bottom:92px;z-index:2147483000;margin:0}' +
     '.daf-entry-icon:hover{transform:scale(1.12)}' +
     '.daf-entry-icon img{width:30px;height:30px;display:block;pointer-events:none;user-select:none;-webkit-user-drag:none}' +
-    '.daf-toast-wrap{position:fixed;left:12px;bottom:12px;z-index:2147483001;display:flex;flex-direction:column;gap:8px;width:300px;pointer-events:none}' +
+    '.daf-toast-wrap{position:fixed;left:20px;bottom:20px;z-index:2147483001;display:flex;flex-direction:column;gap:8px;width:300px;pointer-events:none}' +
     '.daf-toast{pointer-events:auto;position:relative;overflow:hidden;background:rgba(23,26,33,.95);color:#e8e8e8;border-left:3px solid #67c23a;border-radius:8px;box-shadow:0 6px 20px rgba(0,0,0,.45);padding:8px 10px 8px;font:12px/1.5 "Microsoft YaHei",sans-serif}' +
     '.daf-toast.error{border-left-color:#f56c6c}.daf-toast.warn{border-left-color:#e6a23c}' +
     '.daf-toast-head{display:flex;justify-content:space-between;align-items:center;gap:8px}' +
@@ -2050,6 +2126,7 @@
       GM_registerMenuCommand('bangbang-auto：启动/停止 星推荐领取', () => { state.starRunning ? stopStar() : startStar(); buildPanel(); });
       GM_registerMenuCommand('bangbang-auto：星推荐领取一次', () => { if (state.starRunning) stopStar(); else startStarOnce(); buildPanel(); });
       GM_registerMenuCommand('bangbang-auto：验证数据抓取', runSelfTest);
+      GM_registerMenuCommand('bangbang-auto：诊断图标位置', diagnoseEntryIcon);
     } catch (e) {}
   }
 
