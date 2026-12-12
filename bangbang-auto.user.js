@@ -1,7 +1,7 @@
 // ==UserScript==
-// @name         bangbang-auto
+// @name         邦邦的乱炖锅
 // @namespace    local.bangbang.auto
-// @version      0.5.4
+// @version      0.5.5
 // @description  1) 斗鱼粉丝钓鱼：直播间窗口自动抛竿/收杆（收杆失败自动重试），自动选择鱼竿/鱼饵，可选自动购买中级鱼饵（鱼翅不足自动停止），可选自动领取本房图鉴/我的图鉴奖励（陪伴印章）；2) 全民星推荐：自动寻找有金币的直播间，跳转挂机（仅工作页自动暂停视频，不影响你正在看的直播间）并按服务端时机自适应领取红包，领完自动关闭直播间。保守节奏防封：单工作页、请求间隔≥10秒、随机抖动、可单次领取。
 // @author       local
 // @license      MIT
@@ -22,6 +22,9 @@
 
 (function () {
   'use strict';
+
+  const SCRIPT_NAME = '邦邦的乱炖锅';
+  const SCRIPT_VER = '0.5.5';
 
   /* ==========================================================================
    * 常量
@@ -57,6 +60,10 @@
     PANEL_POS: 'daf_panel_pos',
     SHOP_ITEMS: 'daf_shop_items',
   };
+  /* 多直播间并发：领取指令/结果/关闭信号均按房间号分键 */
+  const claimCmdKey = (rid) => K.CLAIM_CMD + '_' + rid;
+  const claimResKey = (rid) => K.CLAIM_RES + '_' + rid;
+  const closeSigKey = (rid) => K.CLOSE_SIG + '_' + rid;
   const DEF_SETTINGS = {
     fishing: { autoStart: true, autoStartOnRoom: true, mode: 'all', pollMs: 1500, rodPref: 'best', baitPref: 'best',
                guideAuto: false, guideIntervalMs: 15 * 60 * 1000,
@@ -64,7 +71,7 @@
     star: { autoStart: false, probeLimit: 12, maxAttempts: 5, prewarmMs: 4000,
             idlePollMs: 45000, dailyAction: 'wait', notifyOnClaim: false,
             bagsPerRun: 0, dailyBagCap: 0, jitter: true,
-            roomGapMin: 3000, roomGapMax: 8000, adaptivePollMs: 15000 },
+            roomGapMin: 3000, roomGapMax: 8000, adaptivePollMs: 15000, maxWorkers: 5 },
     capture: false,
     captureAll: false,
     panelOpen: false,
@@ -133,11 +140,11 @@
     const line = { t: new Date().toLocaleTimeString('zh-CN', { hour12: false }), m: String(msg), type };
     logBuf.push(line);
     if (logBuf.length > 200) logBuf.shift();
-    console.log('[bangbang-auto]', msg);
+    console.log('[' + SCRIPT_NAME + ']', msg);
     renderLog();
     if (type === 'success' && state.settings.star.notifyOnClaim &&
         typeof GM_notification !== 'undefined') {
-      try { GM_notification({ title: 'bangbang-auto', text: String(msg), timeout: 5000 }); } catch (e) {}
+      try { GM_notification({ title: SCRIPT_NAME, text: String(msg), timeout: 5000 }); } catch (e) {}
     }
   }
 
@@ -419,8 +426,7 @@
     starDoneBags: new Set(),
     starRecentRooms: new Map(),
     riskHits: [],
-    workerWin: null,
-    workerRid: null,
+    workers: new Map(),
     baitWarned: false,
     baitLastTry: 0,
     rodTried: false,
@@ -1170,7 +1176,7 @@
     log('[星推荐] ✅ 房间 ' + cand.rid + ' 领取成功' + (source ? '（' + source + '）' : '') +
         '：金币 ' + s.coins + '，星光棒 ' + s.starlight + (s.total === 0 ? '（空包）' : ''), 'success');
     markBagDone(cand.rid, cand.bag.id);
-    closeWorker();
+    closeWorker(cand.rid);
   }
 
   function handleSnatchResult(resp, cand, firstAttempt) {
@@ -1187,17 +1193,17 @@
       if (firstAttempt) recordRiskFirst12001(cand.rid, cand.bag.id);
       log('[星推荐] 房间 ' + cand.rid + ' 红包已派完(12001)');
       markBagDone(cand.rid, cand.bag.id);
-      closeWorker();
+      closeWorker(cand.rid);
       return { kind: 'exhausted' };
     }
     if (err === -1 && /上限|次数/.test(msg)) {
       log('[星推荐] 已达每日领取上限');
-      closeWorker();
+      closeWorker(cand.rid);
       return { kind: 'limit' };
     }
     if (/登录|鉴权|csrf|token|凭证/i.test(msg)) {
       log('[星推荐] 领取鉴权失败: ' + msg, 'error');
-      closeWorker();
+      closeWorker(cand.rid);
       return { kind: 'auth' };
     }
     log('[星推荐] 未知响应 error=' + err + ' msg=' + msg, 'warn');
@@ -1215,39 +1221,47 @@
   }
 
   function openWorker(rid) {
-    try { closeWorker(); } catch (e) {}
-    state.workerRid = String(rid);
-    const url = 'https://www.douyu.com/' + rid + '?daf_worker=1';
+    const r = String(rid);
+    // 清理上次残留的指令/关闭信号（注意：不能写 CLOSE_SIG，否则工作页会误以为被要求关闭）
+    try { GM_setValue(closeSigKey(r), null); } catch (e) {}
+    try { GM_setValue(claimCmdKey(r), null); } catch (e) {}
+    try { GM_setValue(claimResKey(r), null); } catch (e) {}
+    const url = 'https://www.douyu.com/' + r + '?daf_worker=1';
+    let win = null;
     if (typeof GM_openInTab === 'function') {
       try {
         const tab = GM_openInTab(url, { active: false, setParent: true });
-        if (tab) {
-          if (tab && typeof tab.close === 'function') state.workerWin = tab;
-          return true;
-        }
+        if (tab) win = tab;
       } catch (e) {}
     }
-    try {
-      state.workerWin = window.open(url, '_blank');
-    } catch (e) { state.workerWin = null; }
-    if (!state.workerWin) log('[星推荐] 无法打开工作直播间（弹窗被拦截）。工作页依赖关闭信号自关，不影响领取', 'warn');
+    if (!win) {
+      try { win = window.open(url, '_blank'); } catch (e) { win = null; }
+    }
+    state.workers.set(r, win);
+    if (!win) log('[星推荐] 无法打开工作直播间 ' + r + '（弹窗被拦截）。工作页依赖关闭信号自关，不影响领取', 'warn');
     return true;
   }
-  function closeWorker() {
-    try {
-      if (state.workerRid) GM_setValue(K.CLOSE_SIG, { rid: state.workerRid, ts: Date.now() });
-    } catch (e) {}
-    try { GM_setValue(K.CLAIM_CMD, null); } catch (e) {}
-    try { if (state.workerWin) state.workerWin.close(); } catch (e) {}
-    state.workerWin = null;
-    state.workerRid = null;
+  function closeWorker(rid) {
+    const r = String(rid || '');
+    if (r) {
+      try { GM_setValue(closeSigKey(r), { rid: r, ts: Date.now() }); } catch (e) {}
+      try { GM_setValue(claimCmdKey(r), null); } catch (e) {}
+      try {
+        const w = state.workers.get(r);
+        if (w && typeof w.close === 'function') w.close();
+      } catch (e) {}
+      state.workers.delete(r);
+    }
+  }
+  function closeAllWorkers() {
+    for (const r of Array.from(state.workers.keys())) closeWorker(r);
   }
 
   async function readWorkerResult(cand) {
     try {
-      const res = GM_getValue(K.CLAIM_RES, null);
+      const res = GM_getValue(claimResKey(cand.rid), null);
       if (res && String(res.rid) === String(cand.rid) && String(res.id) === String(cand.bag.id)) {
-        try { GM_setValue(K.CLAIM_RES, null); } catch (e) {}
+        try { GM_setValue(claimResKey(cand.rid), null); } catch (e) {}
         return res;
       }
     } catch (e) {}
@@ -1263,12 +1277,12 @@
     if (wr.result === '12001') {
       log('[星推荐] 房间 ' + cand.rid + ' 红包已派完（工作页确认 12001）');
       markBagDone(cand.rid, cand.bag.id);
-      closeWorker();
+      closeWorker(cand.rid);
       return 'exhausted';
     }
     if (wr.result === 'limit') {
       log('[星推荐] 已达每日领取上限（工作页确认）');
-      closeWorker();
+      closeWorker(cand.rid);
       return 'limit';
     }
     return null;
@@ -1294,11 +1308,11 @@
     }
   }
 
-  async function pickNextRoom() {
+  async function discoverRooms() {
     const controlRid = getRoomId() || '6657';
     const r = await pageFetch(CFG.SQUARE + '?rid=' + controlRid);
     const list = (r.json && Number(r.json.error) === 0 && r.json.data && Array.isArray(r.json.data.redBagList)) ? r.json.data.redBagList : [];
-    if (!list.length) { log('[星推荐] 广场当前没有带红包的候选房间'); return null; }
+    if (!list.length) { log('[星推荐] 广场当前没有带红包的候选房间'); return []; }
 
     const limit = Math.min(list.length, Math.max(1, Number(state.settings.star.probeLimit) || 12));
     const ranked = [];
@@ -1322,11 +1336,11 @@
       } catch (e) {}
       await sleep(200);
     }
-    if (!ranked.length) { log('[星推荐] 探测 ' + limit + ' 个候选后没有可领取的新红包'); return null; }
+    if (!ranked.length) { log('[星推荐] 探测 ' + limit + ' 个候选后没有可领取的新红包'); return []; }
     ranked.sort((a, b) => (b.coins - a.coins) || (b.total - a.total) || (a.waitSec - b.waitSec));
     const best = ranked[0];
-    log('[星推荐] 优选房间 ' + best.rid + '（' + best.anchor + '）：金币池 ' + best.coins + '，星光棒池 ' + best.starlight + '，等待 ' + best.waitSec + ' 秒');
-    return best;
+    log('[星推荐] 优选房间 ' + best.rid + '（' + best.anchor + '）：金币池 ' + best.coins + '，星光棒池 ' + best.starlight + '，等待 ' + best.waitSec + ' 秒；共 ' + ranked.length + ' 个可领红包');
+    return ranked;
   }
 
   function msUntilNextBeijingMidnight() {
@@ -1343,7 +1357,7 @@
     if (!opened) return 'fail';
     const openedAt = Date.now();
     try {
-      GM_setValue(K.CLAIM_CMD, { rid: cand.rid, id: cand.bag.id, code: cand.bag.code, waitSec: cand.waitSec, openedAt: openedAt });
+      GM_setValue(claimCmdKey(cand.rid), { rid: cand.rid, id: cand.bag.id, code: cand.bag.code, waitSec: cand.waitSec, openedAt: openedAt });
     } catch (e) {}
     await sleep(state.settings.star.prewarmMs || 4000);
 
@@ -1357,7 +1371,7 @@
     for (const off of offsets) {
       const target = Math.max(openedAt + off, lastAt + 10000);
       while (Date.now() < target) {
-        if (!state.starRunning) { closeWorker(); return 'stop'; }
+        if (!state.starRunning) { closeWorker(cand.rid); return 'stop'; }
         const wr = await checkWorkerResult(cand);
         if (wr) return wr;
         await sleep(500);
@@ -1383,14 +1397,14 @@
       const hardDeadline = openedAt + Math.max(cand.waitSec * 1000 + 10 * 60 * 1000, 40 * 60 * 1000);
       while (state.starRunning && Date.now() < hardDeadline) {
         await sleep(state.settings.star.adaptivePollMs || 15000);
-        if (!state.starRunning) { closeWorker(); return 'stop'; }
+        if (!state.starRunning) { closeWorker(cand.rid); return 'stop'; }
         const wr = await checkWorkerResult(cand);
         if (wr) return wr;
         const st = await queryBagStatus(cand);
         if (st === 3) {
           log('[星推荐] 房间 ' + cand.rid + ' 红包已结束（room/list 确认）');
           markBagDone(cand.rid, cand.bag.id);
-          closeWorker();
+          closeWorker(cand.rid);
           return 'exhausted';
         }
         try {
@@ -1404,7 +1418,7 @@
       log('[星推荐] 房间 ' + cand.rid + ' 等待超时，换下一个');
     }
     markBagDone(cand.rid, cand.bag.id);
-    closeWorker();
+    closeWorker(cand.rid);
     log('[星推荐] 房间 ' + cand.rid + ' 未领取成功，换下一个');
     return 'fail';
   }
@@ -1423,12 +1437,17 @@
       }
       state.lockWarnedStar = false;
 
-      const cand = await pickNextRoom();
-      if (!cand) {
+      const maxW = Math.max(1, Math.min(10, Number(state.settings.star.maxWorkers) || 1));
+      const ranked = await discoverRooms();
+      if (!ranked.length) {
         await sleep(state.settings.star.idlePollMs || 45000);
       } else {
-        const res = await processRoom(cand);
-        if (res === 'limit') {
+        // 单次模式只跑 1 个；常规模式最多同时打开 maxWorkers 个直播间
+        const count = state.starOneShot ? 1 : maxW;
+        const cands = ranked.slice(0, count);
+        log('[星推荐] 本轮并行处理 ' + cands.length + ' 个直播间（最多 ' + maxW + ' 个）');
+        const results = await Promise.all(cands.map((c) => processRoom(c)));
+        if (results.indexOf('limit') !== -1) {
           if (state.settings.star.dailyAction === 'wait' && !state.starOneShot) {
             let waitMs = msUntilNextBeijingMidnight();
             log('[星推荐] 已达每日上限，休眠至次日 00:00:30 后自动恢复（约 ' + Math.round(waitMs / 60000) + ' 分钟）');
@@ -1440,17 +1459,18 @@
             log('[星推荐] 已达每日上限，已停止（可在设置中改为“休眠等待次日恢复”）');
             state.starRunning = false;
           }
-        } else if (res === 'auth') {
+        } else if (results.indexOf('auth') !== -1) {
           log('[星推荐] 鉴权失败，已停止。请确认登录状态后重新开启', 'error');
           state.starRunning = false;
         } else {
           const cfg = state.settings.star;
-          let stopNow = state.starOneShot && (res === 'success' || res === 'exhausted' || res === 'fail');
-          if (res === 'success' && cfg.bagsPerRun > 0 && state.starSessionBags >= cfg.bagsPerRun) {
+          const anySuccess = results.indexOf('success') !== -1;
+          let stopNow = state.starOneShot && (anySuccess || results.indexOf('exhausted') !== -1 || results.indexOf('fail') !== -1);
+          if (anySuccess && cfg.bagsPerRun > 0 && state.starSessionBags >= cfg.bagsPerRun) {
             log('[星推荐] 本批次已领满 ' + cfg.bagsPerRun + ' 个红包，自动停止');
             stopNow = true;
           }
-          if (res === 'success' && cfg.dailyBagCap > 0 && stats.star.bags >= cfg.dailyBagCap) {
+          if (anySuccess && cfg.dailyBagCap > 0 && stats.star.bags >= cfg.dailyBagCap) {
             log('[星推荐] 今日红包数已达上限（' + cfg.dailyBagCap + ' 个），自动停止');
             stopNow = true;
           }
@@ -1500,7 +1520,7 @@
   function stopStar() {
     state.starRunning = false;
     clearTimeout(starTimer);
-    closeWorker();
+    closeAllWorkers();
     log('[星推荐] 自动领取已停止');
     updateButtons();
   }
@@ -1570,7 +1590,7 @@
       }
       const box = document.createElement('div');
       box.className = 'daf-toast ' + (type || 'success');
-      box.innerHTML = '<div class="daf-toast-head"><span class="daf-toast-title"></span><span class="daf-toast-x">✕</span></div>' +
+      box.innerHTML = '<div class="daf-toast-head"><img class="daf-toast-logo" src="' + LOGO_URI + '" alt=""><span class="daf-toast-title"></span><span class="daf-toast-x">✕</span></div>' +
         '<div class="daf-toast-body"></div><div class="daf-toast-bar"></div>';
       const tEl = box.querySelector('.daf-toast-title');
       const bEl = box.querySelector('.daf-toast-body');
@@ -1662,8 +1682,8 @@
     const icon = document.createElement('div');
     icon.id = 'daf-entry-icon';
     icon.className = 'daf-entry-icon';
-    icon.title = 'bangbang-auto（乱炖锅）';
-    icon.innerHTML = '<img src="' + LOGO_URI + '" alt="bangbang-auto">';
+    icon.title = SCRIPT_NAME + ' v' + SCRIPT_VER;
+    icon.innerHTML = '<img src="' + LOGO_URI + '" alt="' + SCRIPT_NAME + '">';
     const open = (ev) => {
       try { ev.preventDefault(); ev.stopPropagation(); } catch (e) {}
       try { log('[入口] 点击图标'); } catch (e) {}
@@ -1687,7 +1707,15 @@
             c.el.parentElement.insertBefore(icon, c.el);
           }
         } else {
-          if (icon.parentElement !== c.el) c.el.appendChild(icon);
+          if (icon.parentElement !== c.el) {
+            // 保持原有图标顺序：优先插在“收起箭头/更多/工具”类节点之前，否则末尾追加
+            let marker = null;
+            try {
+              marker = c.el.querySelector('[class*="arrow"],[class*="Arrow"],[class*="more"],[class*="More"],[class*="expand"],[class*="Expand"],[class*="tool"],[class*="Tool"]');
+            } catch (e) {}
+            if (marker) c.el.insertBefore(icon, marker);
+            else c.el.appendChild(icon);
+          }
         }
         icon.classList.remove('floating');
         if (isVisibleEl(icon)) { placed = true; break; }
@@ -1797,7 +1825,7 @@
     if (panel) { document.body.appendChild(panel); applyPanelVisibility(); return; }
     panel = el('div', 'daf-panel');
     panel.innerHTML =
-      '<div class="daf-head"><span class="daf-title">🎣 bangbang-auto</span>' +
+      '<div class="daf-head"><span class="daf-title"><img class="daf-logo" src="' + LOGO_URI + '" alt="">' + SCRIPT_NAME + ' v' + SCRIPT_VER + '</span>' +
       '<span class="daf-collapse" title="收起/展开">—</span></div>' +
       '<div class="daf-tabs">' +
       '<button data-tab="fish" class="daf-tab on">钓鱼</button>' +
@@ -1855,6 +1883,8 @@
           '<span class="daf-hint">0=不限；建议 1~5，防止误烧鱼翅</span></div>' +
         '<div class="daf-row"><label>星推荐每次探测房间数</label><input type="number" id="dafProbeLimit" min="1" max="30" value="12"></div>' +
         '<div class="daf-row"><label>每个红包最多尝试次数</label><input type="number" id="dafMaxAttempts" min="1" max="5" value="5"></div>' +
+        '<div class="daf-row"><label>同时打开直播间数</label><input type="number" id="dafMaxWorkers" min="1" max="10" value="5">' +
+          '<span class="daf-hint">星推荐并行挂机的房间数；越多效率越高但风控风险越大，建议 1-3</span></div>' +
         '<div class="daf-row"><label>单次运行红包上限</label><input type="number" id="dafBagsPerRun" min="0" max="500" value="0">' +
           '<span class="daf-hint">0=不限；设 5 表示每次启动领 5 个就自动停（降低风控）</span></div>' +
         '<div class="daf-row"><label>今日红包数上限</label><input type="number" id="dafDailyBagCap" min="0" max="500" value="0">' +
@@ -1918,6 +1948,7 @@
     setVal('dafCaptureAll', s.captureAll, true);
     setVal('dafProbeLimit', s.star.probeLimit);
     setVal('dafMaxAttempts', s.star.maxAttempts);
+    setVal('dafMaxWorkers', s.star.maxWorkers);
     setVal('dafDailyAction', s.star.dailyAction);
     setVal('dafAutoRoomFish', s.fishing.autoStartOnRoom, true);
     setVal('dafGuideAuto', s.fishing.guideAuto, true);
@@ -1940,6 +1971,7 @@
     s.captureAll = panel.querySelector('#dafCaptureAll').checked;
     s.star.probeLimit = Math.min(30, Math.max(1, Number(panel.querySelector('#dafProbeLimit').value) || 12));
     s.star.maxAttempts = Math.min(5, Math.max(1, Number(panel.querySelector('#dafMaxAttempts').value) || 5));
+    s.star.maxWorkers = Math.min(10, Math.max(1, Number(panel.querySelector('#dafMaxWorkers').value) || 5));
     s.star.dailyAction = panel.querySelector('#dafDailyAction').value;
     s.fishing.autoStartOnRoom = panel.querySelector('#dafAutoRoomFish').checked;
     s.fishing.guideAuto = panel.querySelector('#dafGuideAuto').checked;
@@ -1980,7 +2012,8 @@
   GM_addStyle(
     '.daf-panel{position:fixed;right:16px;bottom:16px;width:340px;max-height:70vh;background:#171a21;color:#e8e8e8;border-radius:10px;box-shadow:0 8px 30px rgba(0,0,0,.5);z-index:2147483000;font:13px/1.5 "Microsoft YaHei",sans-serif;overflow:hidden;display:flex;flex-direction:column}' +
     '.daf-head{display:flex;justify-content:space-between;align-items:center;padding:10px 12px;background:#20242e;cursor:default}' +
-    '.daf-title{font-weight:600}' +
+    '.daf-title{font-weight:600;display:flex;align-items:center}' +
+    '.daf-logo{width:20px;height:20px;margin-right:6px;display:block}' +
     '.daf-collapse{cursor:pointer;padding:0 6px;color:#9aa0aa}' +
     '.daf-tabs{display:flex;background:#20242e;border-bottom:1px solid #2c313c}' +
     '.daf-tab{flex:1;background:transparent;border:none;color:#9aa0aa;padding:8px 0;cursor:pointer;font-size:13px}' +
@@ -2000,18 +2033,19 @@
     '.daf-log{font-size:11px;max-height:40vh;overflow:auto}' +
     '.daf-logline{padding:3px 0;border-bottom:1px dashed #2c313c;word-break:break-all}' +
     '.daf-logline.success{color:#67c23a}.daf-logline.error{color:#f56c6c}.daf-logline.warn{color:#e6a23c}' +
-    '.daf-entry-icon{display:inline-flex;width:30px;height:30px;margin:0 4px;vertical-align:middle;cursor:pointer;align-items:center;justify-content:center;background:transparent;border:none;border-radius:0;padding:0;transition:transform .15s ease}' +
+    '.daf-entry-icon{display:inline-flex;width:33px;height:33px;margin:0 4px;vertical-align:middle;cursor:pointer;align-items:center;justify-content:center;background:transparent;border:none;border-radius:0;padding:0;transition:transform .15s ease}' +
     '.daf-entry-icon.floating{position:fixed;right:150px;bottom:92px;z-index:2147483000;margin:0}' +
     '.daf-entry-icon:hover{transform:scale(1.12)}' +
-    '.daf-entry-icon img{width:30px;height:30px;display:block;pointer-events:none;user-select:none;-webkit-user-drag:none}' +
+    '.daf-entry-icon img{width:33px;height:33px;display:block;pointer-events:none;user-select:none;-webkit-user-drag:none}' +
     '.daf-toast-wrap{position:fixed;left:20px;bottom:20px;z-index:2147483001;display:flex;flex-direction:column;gap:8px;width:300px;pointer-events:none}' +
-    '.daf-toast{pointer-events:auto;position:relative;overflow:hidden;background:rgba(23,26,33,.95);color:#e8e8e8;border-left:3px solid #67c23a;border-radius:8px;box-shadow:0 6px 20px rgba(0,0,0,.45);padding:8px 10px 8px;font:12px/1.5 "Microsoft YaHei",sans-serif}' +
+    '.daf-toast{pointer-events:auto;position:relative;overflow:hidden;background:rgba(255,255,255,.97);color:#333;border-left:3px solid #67c23a;border-radius:8px;box-shadow:0 6px 20px rgba(0,0,0,.15);padding:8px 10px 8px;font:12px/1.5 "Microsoft YaHei",sans-serif}' +
     '.daf-toast.error{border-left-color:#f56c6c}.daf-toast.warn{border-left-color:#e6a23c}' +
     '.daf-toast-head{display:flex;justify-content:space-between;align-items:center;gap:8px}' +
-    '.daf-toast-title{font-weight:600;color:#ffb347}' +
-    '.daf-toast-x{cursor:pointer;color:#9aa0aa;padding:0 4px;font-size:12px}' +
-    '.daf-toast-x:hover{color:#fff}' +
-    '.daf-toast-body{margin-top:2px;color:#cfd3da;word-break:break-all}' +
+    '.daf-toast-logo{width:18px;height:18px;flex:none;display:block}' +
+    '.daf-toast-title{font-weight:600;color:#ff7800;flex:1}' +
+    '.daf-toast-x{cursor:pointer;color:#999;padding:0 4px;font-size:12px}' +
+    '.daf-toast-x:hover{color:#333}' +
+    '.daf-toast-body{margin-top:2px;color:#555;word-break:break-all}' +
     '.daf-toast-bar{position:absolute;left:0;bottom:0;height:2px;width:100%;background:#67c23a;transform-origin:left center}' +
     '.daf-toast.error .daf-toast-bar{background:#f56c6c}.daf-toast.warn .daf-toast-bar{background:#e6a23c}'
   );
@@ -2048,7 +2082,7 @@
     const claimLoop = async () => {
       if (workerClaimBusy) return;
       let cmd = null;
-      try { cmd = GM_getValue(K.CLAIM_CMD, null); } catch (e) {}
+      try { cmd = GM_getValue(claimCmdKey(myRid), null); } catch (e) {}
       if (!cmd || String(cmd.rid) !== myRid) return;
       workerClaimBusy = true;
       try {
@@ -2059,7 +2093,7 @@
           const target = Math.max(openedAt + off, last + 10000);
           while (Date.now() < target) {
             let sig = null;
-            try { sig = GM_getValue(K.CLOSE_SIG, null); } catch (e) {}
+            try { sig = GM_getValue(closeSigKey(myRid), null); } catch (e) {}
             if (sig && String(sig.rid) === myRid) return;
             await sleep(1000);
           }
@@ -2069,17 +2103,17 @@
             const j = resp.json;
             const err = j ? Number(j.error) : -999;
             if (err === 0) {
-              GM_setValue(K.CLAIM_RES, { rid: String(cmd.rid), id: cmd.id, result: 'success', prizes: (j.data && j.data.prizeList) || [], ts: Date.now() });
-              console.log('[bangbang-auto][工作页] 领取成功，已通知控制页');
+              GM_setValue(claimResKey(myRid), { rid: String(cmd.rid), id: cmd.id, result: 'success', prizes: (j.data && j.data.prizeList) || [], ts: Date.now() });
+              console.log('[' + SCRIPT_NAME + '][工作页] 领取成功，已通知控制页');
               return;
             }
             if (err === 12001 || err === -1) {
-              GM_setValue(K.CLAIM_RES, { rid: String(cmd.rid), id: cmd.id, result: err === 12001 ? '12001' : 'limit', ts: Date.now() });
+              GM_setValue(claimResKey(myRid), { rid: String(cmd.rid), id: cmd.id, result: err === 12001 ? '12001' : 'limit', ts: Date.now() });
               return;
             }
             if (err === 12006) continue;
           } catch (e) {
-            console.log('[bangbang-auto][工作页] 领取请求异常:', e && e.message);
+            console.log('[' + SCRIPT_NAME + '][工作页] 领取请求异常:', e && e.message);
           }
         }
       } finally {
@@ -2098,7 +2132,7 @@
     };
     const iv = setInterval(() => {
       let sig = null;
-      try { sig = GM_getValue(K.CLOSE_SIG, null); } catch (e) {}
+      try { sig = GM_getValue(closeSigKey(myRid), null); } catch (e) {}
       if (sig && sig.rid && String(sig.rid) === myRid) {
         tryClose();
         clearInterval(iv);
@@ -2116,17 +2150,17 @@
   function registerMenus() {
     if (typeof GM_registerMenuCommand !== 'function') return;
     try {
-      GM_registerMenuCommand('bangbang-auto：打开面板', () => {
+      GM_registerMenuCommand(SCRIPT_NAME + '：打开面板', () => {
         state.settings.panelOpen = true; saveSettings(state.settings);
         buildPanel(); applyPanelVisibility();
       });
-      GM_registerMenuCommand('bangbang-auto：启动/停止 自动钓鱼', () => { state.fishingRunning ? stopFishing() : startFishing(); buildPanel(); });
-      GM_registerMenuCommand('bangbang-auto：立即检查图鉴并领取', () => manualGuideCheck());
-      GM_registerMenuCommand('bangbang-auto：立即购买中级鱼饵', () => manualBuyBait());
-      GM_registerMenuCommand('bangbang-auto：启动/停止 星推荐领取', () => { state.starRunning ? stopStar() : startStar(); buildPanel(); });
-      GM_registerMenuCommand('bangbang-auto：星推荐领取一次', () => { if (state.starRunning) stopStar(); else startStarOnce(); buildPanel(); });
-      GM_registerMenuCommand('bangbang-auto：验证数据抓取', runSelfTest);
-      GM_registerMenuCommand('bangbang-auto：诊断图标位置', diagnoseEntryIcon);
+      GM_registerMenuCommand(SCRIPT_NAME + '：启动/停止 自动钓鱼', () => { state.fishingRunning ? stopFishing() : startFishing(); buildPanel(); });
+      GM_registerMenuCommand(SCRIPT_NAME + '：立即检查图鉴并领取', () => manualGuideCheck());
+      GM_registerMenuCommand(SCRIPT_NAME + '：立即购买中级鱼饵', () => manualBuyBait());
+      GM_registerMenuCommand(SCRIPT_NAME + '：启动/停止 星推荐领取', () => { state.starRunning ? stopStar() : startStar(); buildPanel(); });
+      GM_registerMenuCommand(SCRIPT_NAME + '：星推荐领取一次', () => { if (state.starRunning) stopStar(); else startStarOnce(); buildPanel(); });
+      GM_registerMenuCommand(SCRIPT_NAME + '：验证数据抓取', runSelfTest);
+      GM_registerMenuCommand(SCRIPT_NAME + '：诊断图标位置', diagnoseEntryIcon);
     } catch (e) {}
   }
 
@@ -2146,7 +2180,7 @@
     registerMenus();
     buildPanel();
     updateButtons();
-    log('bangbang-auto 已加载。直播间自动钓鱼：' + (state.settings.fishing.autoStartOnRoom ? '是' : '否') +
+    log(SCRIPT_NAME + ' v' + SCRIPT_VER + ' 已加载。直播间自动钓鱼：' + (state.settings.fishing.autoStartOnRoom ? '是' : '否') +
         '；建议先用「验证数据抓取」按钮做一次自检');
     ensureEntryIcon();
     setInterval(ensureEntryIcon, 2000);
