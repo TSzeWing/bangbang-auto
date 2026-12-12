@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         bangbang-auto
 // @namespace    local.bangbang.auto
-// @version      0.4.6
+// @version      0.5.0
 // @description  1) 斗鱼粉丝钓鱼：直播间窗口自动抛竿/收杆（收杆失败自动重试），自动选择鱼竿/鱼饵，可选自动购买中级鱼饵（鱼翅不足自动停止），可选自动领取本房图鉴/我的图鉴奖励（陪伴印章）；2) 全民星推荐：自动寻找有金币的直播间，跳转挂机（仅工作页自动暂停视频，不影响你正在看的直播间）并按服务端时机自适应领取红包，领完自动关闭直播间。保守节奏防封：单工作页、请求间隔≥10秒、随机抖动、可单次领取。
 // @author       local
 // @license      MIT
@@ -68,7 +68,7 @@
             roomGapMin: 3000, roomGapMax: 8000, adaptivePollMs: 15000 },
     capture: false,
     captureAll: false,
-    panelOpen: true,
+    panelOpen: false,
   };
 
   /* ==========================================================================
@@ -443,6 +443,9 @@
     buyWarnedOnce: false,
     homeLogged: false,
     guideLogged: false,
+    fishNames: {},
+    lastReelAt: 0,
+    lastCast20At: 0,
   };
 
   /* 今日已购买鱼饵次数（按天持久化） */
@@ -900,11 +903,42 @@
         }
         return;
       }
-      log('[钓鱼] 鱼饵不足，已停止自动钓鱼', 'error'); stopFishing(); return;
+      log('[钓鱼] 鱼饵不足，已停止自动钓鱼', 'error');
+      showToast('⚠️ 鱼饵不足', '自动钓鱼已停止，请补充鱼饵后重新开启', 'error');
+      stopFishing();
+      return;
     }
     if (Number(j.error) === 1001007) { log('[钓鱼] 操作失败(1001007)，尝试收杆复位'); await reelIn(); return; }
-    if (Number(j.error) === 1002) { log('[钓鱼] 接口返回未登录，请先登录斗鱼账号', 'error'); return; }
+    if (Number(j.error) === 1002) {
+      log('[钓鱼] 接口返回未登录，请先登录斗鱼账号', 'error');
+      showToast('⚠️ 未登录', '请登录斗鱼后重新开启自动钓鱼', 'error');
+      return;
+    }
     log('[钓鱼] 抛竿失败: error=' + j.error + ' msg=' + j.msg, 'warn');
+  }
+
+  /* 钓到的鱼名映射：从图鉴列表取 fishId → 名称（收杆接口只返回 fish.id 和斤数） */
+  async function loadFishNames() {
+    const rid = getRoomId();
+    if (!rid) return;
+    try {
+      const r = await pageFetch(CFG.ROOMACCLIST + '?rid=' + rid + '&type=1&period=1');
+      const d = r.json && Number(r.json.error) === 0 ? r.json.data : null;
+      const list = d && (Array.isArray(d.accList) ? d.accList : []);
+      if (!Array.isArray(list) || !list.length) return;
+      for (const it of list) {
+        if (it && it.fishId != null && it.name) state.fishNames[String(it.fishId)] = String(it.name);
+      }
+      if (Object.keys(state.fishNames).length) {
+        log('[钓鱼] 已加载鱼种名称 ' + Object.keys(state.fishNames).length + ' 种');
+      }
+    } catch (e) {}
+  }
+
+  function fishDisplayName(fish) {
+    if (!fish) return '鱼';
+    const id = fish.id != null ? fish.id : (fish.fishId != null ? fish.fishId : '');
+    return state.fishNames[String(id)] || fish.name || '鱼';
   }
 
   async function reelIn(retriesLeft) {
@@ -915,37 +949,50 @@
     const j = r.json;
     if (!j) { log('[钓鱼] 收杆接口无响应', 'error'); return false; }
     if (Number(j.error) !== 0) {
-      // 1001007 操作失败：稍等后重试（偶发，重试即可成功）
-      if (Number(j.error) === 1001007 && retriesLeft > 0) {
-        log('[钓鱼] 收杆返回 1001007（操作失败），3 秒后重试（剩余 ' + retriesLeft + ' 次）', 'warn');
-        await sleep(3000);
-        return reelIn(retriesLeft - 1);
-      }
-      // 再次查询首页确认状态
+      // 先查首页状态：可能已收杆成功，只是状态同步延迟
       const r2 = await pageFetch(CFG.HOMEPAGE + '?rid=' + rid + '&opt=1');
       const d2 = r2.json && Number(r2.json.error) === 0 ? r2.json.data : null;
       if (d2 && d2.fishing && Number(d2.fishing.stat) === 0) {
         state.fishingNow.end = 0;
+        state.lastReelAt = Date.now();
         log('[钓鱼] 收杆完成（服务端已复位）');
         return true;
       }
+      // 1001007 操作失败：服务端状态未就绪，稍等后重试
+      if (Number(j.error) === 1001007 && retriesLeft > 0) {
+        log('[钓鱼] 收杆返回 1001007（状态未就绪），3 秒后重试（剩余 ' + retriesLeft + ' 次）', 'warn');
+        await sleep(3000);
+        return reelIn(retriesLeft - 1);
+      }
       log('[钓鱼] 收杆失败: error=' + j.error + ' msg=' + j.msg + '（下一轮继续尝试）', 'warn');
+      showToast('⚠️ 收杆失败', 'error=' + j.error + ' ' + (j.msg || ''), 'error');
       return false;
     }
     state.fishingNow.end = 0;
+    state.lastReelAt = Date.now();
     const fish = (j.data && j.data.fish) || null;
+    const fishNm = fishDisplayName(fish);
+    const wei = fish ? Number(fish.wei) || 0 : 0;
     let msg = '[钓鱼] 收杆成功';
+    let toastBody = '';
     if (fish) {
       stats.fish.count += 1;
-      stats.fish.weight += Number(fish.wei) || 0;
-      msg += '：获得' + (fish.name || '鱼') + (fish.wei ? (' ' + fish.wei + '斤') : '');
+      stats.fish.weight += wei;
+      msg += '：获得' + fishNm + (wei ? (' ' + wei + '斤') : '');
+      toastBody = '获得 ' + fishNm + (wei ? (' ' + wei + '斤') : '');
     }
     const awards = (j.data && Array.isArray(j.data.awards)) ? j.data.awards : [];
+    const awardTexts = [];
     for (const a of awards) {
-      if (a && a.awardName) msg += '，' + a.awardName + '×' + a.awardNum;
+      if (a && a.awardName) {
+        msg += '，' + a.awardName + '×' + a.awardNum;
+        awardTexts.push(a.awardName + '×' + a.awardNum);
+      }
     }
+    if (awardTexts.length) toastBody += (toastBody ? '，' : '') + awardTexts.join('，');
     saveStats(stats); updateButtons();
     log(msg, 'success');
+    if (toastBody) showToast('🎣 收杆成功', toastBody, 'success');
     return true;
   }
 
@@ -1072,22 +1119,37 @@
         const r = await pageFetch(CFG.HOMEPAGE + '?rid=' + rid + '&opt=1');
         const j = r.json;
         if (!j) { log('[钓鱼] 钓鱼首页无响应，稍后重试', 'warn'); }
-        else if (Number(j.error) === 1002) { log('[钓鱼] 未登录（error 1002），请登录斗鱼后重新开启', 'error'); stopFishing(); return; }
+        else if (Number(j.error) === 1002) {
+          log('[钓鱼] 未登录（error 1002），请登录斗鱼后重新开启', 'error');
+          showToast('⚠️ 未登录', '请登录斗鱼后重新开启自动钓鱼', 'error');
+          stopFishing();
+          return;
+        }
         else if (Number(j.error) !== 0) { log('[钓鱼] 首页接口异常: ' + JSON.stringify(j), 'warn'); }
         else {
           const data = j.data || {};
           await ensureRod(data);
           const f = data.fishing || {};
           const stat = Number(f.stat);
+          // 收杆成功后服务端状态有延迟：12 秒内不再触发收杆，避免重复请求报 1001007
+          const reelCooling = Date.now() - state.lastReelAt < 12000;
           if (stat === 2) {
-            log('[钓鱼] 检测到未收杆，立即收杆');
-            await reelIn();
+            if (!reelCooling) { log('[钓鱼] 检测到未收杆，立即收杆'); await reelIn(); }
           } else if (stat === 1) {
-            if (Date.now() >= Number(f.fishEtMs || 0)) await reelIn();
+            // 到点后略等 1.5 秒再收，避免边界时刻服务端未就绪导致 1001007
+            if (!reelCooling && Date.now() >= Number(f.fishEtMs || 0) + 1500) await reelIn();
           } else if (stat === 0) {
             // 刚抛竿后服务端状态同步需要一点时间：在预计收杆时间前不再重复抛竿
             if (Date.now() < state.fishingNow.end) { /* 等待服务端状态同步 */ }
             else await castFish(data);
+          } else if (stat === 20) {
+            // 首次进入/特殊阶段：按“待抛竿”处理，10 秒限一次，失败会输出错误码
+            if (Date.now() < state.fishingNow.end) { /* 等待状态同步 */ }
+            else if (Date.now() - state.lastCast20At >= 10000) {
+              state.lastCast20At = Date.now();
+              log('[钓鱼] 特殊状态 fishing.stat=20，尝试抛竿（若失败请看返回错误码）', 'warn');
+              await castFish(data);
+            }
           } else {
             log('[钓鱼] 未知状态 fishing.stat=' + stat, 'warn');
           }
@@ -1110,6 +1172,7 @@
     state.buyWarnedOnce = false;
     state.lastGuideCheck = Date.now(); // 启动后先等一个周期再做首次图鉴检查
     log('[钓鱼] 自动钓鱼已启动（模式: ' + state.settings.fishing.mode + '）');
+    loadFishNames(); // 异步加载鱼种名称（收杆日志/弹窗显示鱼名用）
     clearTimeout(fishTimer);
     fishingLoop();
     updateButtons();
@@ -1561,6 +1624,103 @@
     return n;
   }
 
+  /* ==========================================================================
+   * 左下角关键信息弹窗（参考 DouyuEx）：右上 X 关闭，底部 3 秒进度条，自动关闭
+   * 仅用于关键事件：收杆成功（鱼名/斤数/奖励）、重要报错
+   * ======================================================================== */
+  function showToast(title, body, type) {
+    try {
+      if (!document.body) return;
+      let wrap = document.getElementById('daf-toast-wrap');
+      if (!wrap) {
+        wrap = document.createElement('div');
+        wrap.id = 'daf-toast-wrap';
+        wrap.className = 'daf-toast-wrap';
+        document.body.appendChild(wrap);
+      }
+      const box = document.createElement('div');
+      box.className = 'daf-toast ' + (type || 'success');
+      box.innerHTML = '<div class="daf-toast-head"><span class="daf-toast-title"></span><span class="daf-toast-x">✕</span></div>' +
+        '<div class="daf-toast-body"></div><div class="daf-toast-bar"></div>';
+      const tEl = box.querySelector('.daf-toast-title');
+      const bEl = box.querySelector('.daf-toast-body');
+      if (tEl) tEl.textContent = String(title || '');
+      if (bEl) bEl.textContent = String(body || '');
+      const bar = box.querySelector('.daf-toast-bar');
+      const close = () => { try { if (box.parentNode) box.parentNode.removeChild(box); } catch (e) { box.style.display = 'none'; } };
+      const x = box.querySelector('.daf-toast-x');
+      if (x) x.addEventListener('click', close);
+      wrap.appendChild(box);
+      while (wrap.children.length > 4) wrap.removeChild(wrap.firstChild);
+      // 3 秒进度条：从满到 0
+      if (bar) {
+        bar.style.transform = 'scaleX(1)';
+        requestAnimationFrame(() => {
+          bar.style.transition = 'transform 3s linear';
+          bar.style.transform = 'scaleX(0)';
+        });
+      }
+      setTimeout(close, 3000);
+    } catch (e) {}
+  }
+
+  /* ==========================================================================
+   * 直播间礼物栏入口图标（乱炖锅造型）：点击打开/收起插件面板
+   * ======================================================================== */
+  function potSvg() {
+    return '<svg viewBox="0 0 48 48" width="30" height="30" xmlns="http://www.w3.org/2000/svg">' +
+      '<ellipse cx="24" cy="19.5" rx="15" ry="3.4" fill="#4b5563"></ellipse>' +
+      '<path d="M9.5 20.5h29l-3 14.6c-.5 2.4-2.6 4.1-5.1 4.1H17.6c-2.5 0-4.6-1.7-5.1-4.1l-3-14.6z" fill="#6b7280"></path>' +
+      '<path d="M12.2 25h23.6l-.9 4.4H13.1L12.2 25z" fill="#9ca3af" opacity=".55"></path>' +
+      '<rect x="3" y="18.2" width="6.4" height="4.2" rx="2.1" fill="#4b5563"></rect>' +
+      '<rect x="38.6" y="18.2" width="6.4" height="4.2" rx="2.1" fill="#4b5563"></rect>' +
+      '<path d="M16 14.6c1.7-1.9.4-3.8 0-5.2" stroke="#e5e7eb" stroke-width="1.6" fill="none" stroke-linecap="round" opacity=".85"></path>' +
+      '<path d="M24 13.4c1.7-1.9.4-3.8 0-5.2" stroke="#e5e7eb" stroke-width="1.6" fill="none" stroke-linecap="round" opacity=".85"></path>' +
+      '<path d="M32 14.6c1.7-1.9.4-3.8 0-5.2" stroke="#e5e7eb" stroke-width="1.6" fill="none" stroke-linecap="round" opacity=".85"></path>' +
+      '<circle cx="18.6" cy="30.5" r="1.5" fill="#111827"></circle>' +
+      '<circle cx="29.4" cy="30.5" r="1.5" fill="#111827"></circle>' +
+      '<path d="M20.4 34c1.9 1.9 5.3 1.9 7.2 0" stroke="#111827" stroke-width="1.5" fill="none" stroke-linecap="round"></path>' +
+      '</svg>';
+  }
+
+  function injectEntryIcon() {
+    try {
+      if (!document.body) return;
+      if (document.getElementById('daf-entry-icon')) return;
+      let anchor = null;
+      const nodes = document.querySelectorAll('div,span,button,a,li');
+      for (const n of nodes) {
+        const t = (n.textContent || '').trim();
+        if (t === '背包') { anchor = n; break; }
+      }
+      const icon = document.createElement('div');
+      icon.id = 'daf-entry-icon';
+      icon.className = 'daf-entry-icon';
+      icon.title = 'bangbang-auto（乱炖锅）';
+      icon.innerHTML = potSvg();
+      icon.addEventListener('click', (ev) => {
+        try { ev.stopPropagation(); ev.preventDefault(); } catch (e) {}
+        togglePanelVisible();
+      });
+      if (anchor && anchor.parentElement) {
+        anchor.parentElement.insertBefore(icon, anchor.nextSibling);
+      } else {
+        icon.classList.add('fixed');
+        document.body.appendChild(icon);
+      }
+    } catch (e) {}
+  }
+
+  function togglePanelVisible() {
+    state.settings.panelOpen = !state.settings.panelOpen;
+    saveSettings(state.settings);
+    applyPanelVisibility();
+  }
+  function applyPanelVisibility() {
+    if (!panel) return;
+    panel.style.display = state.settings.panelOpen ? '' : 'none';
+  }
+
   let panel = null;
   /* 面板拖动：按住标题栏拖动，位置保存到本地，下次打开恢复 */
   function makePanelDraggable() {
@@ -1605,7 +1765,7 @@
   }
 
   function buildPanel() {
-    if (panel) { document.body.appendChild(panel); return; }
+    if (panel) { document.body.appendChild(panel); applyPanelVisibility(); return; }
     panel = el('div', 'daf-panel');
     panel.innerHTML =
       '<div class="daf-head"><span class="daf-title">🎣 bangbang-auto</span>' +
@@ -1713,6 +1873,7 @@
     panel.querySelector('#dafCaptureAll').addEventListener('change', () => { state.settings.captureAll = panel.querySelector('#dafCaptureAll').checked; saveSettings(state.settings); });
 
     syncUIFromSettings();
+    applyPanelVisibility();
   }
 
   function syncUIFromSettings() {
@@ -1806,7 +1967,20 @@
     '.daf-stats b{color:#ff7800}' +
     '.daf-log{font-size:11px;max-height:40vh;overflow:auto}' +
     '.daf-logline{padding:3px 0;border-bottom:1px dashed #2c313c;word-break:break-all}' +
-    '.daf-logline.success{color:#67c23a}.daf-logline.error{color:#f56c6c}.daf-logline.warn{color:#e6a23c}'
+    '.daf-logline.success{color:#67c23a}.daf-logline.error{color:#f56c6c}.daf-logline.warn{color:#e6a23c}' +
+    '.daf-entry-icon{width:34px;height:34px;box-sizing:border-box;display:inline-flex;align-items:center;justify-content:center;border-radius:50%;background:rgba(255,120,0,.14);border:1px solid rgba(255,120,0,.55);cursor:pointer;transition:transform .15s ease,background .15s ease;vertical-align:middle;margin-left:6px}' +
+    '.daf-entry-icon:hover{transform:scale(1.12);background:rgba(255,120,0,.3)}' +
+    '.daf-entry-icon.fixed{position:fixed;right:150px;bottom:34px;z-index:2147482999;background:#20242e;border-color:#ff7800;box-shadow:0 4px 16px rgba(0,0,0,.5)}' +
+    '.daf-toast-wrap{position:fixed;left:16px;bottom:150px;z-index:2147483001;display:flex;flex-direction:column;gap:8px;width:300px;pointer-events:none}' +
+    '.daf-toast{pointer-events:auto;position:relative;overflow:hidden;background:rgba(23,26,33,.95);color:#e8e8e8;border-left:3px solid #67c23a;border-radius:8px;box-shadow:0 6px 20px rgba(0,0,0,.45);padding:8px 10px 8px;font:12px/1.5 "Microsoft YaHei",sans-serif}' +
+    '.daf-toast.error{border-left-color:#f56c6c}.daf-toast.warn{border-left-color:#e6a23c}' +
+    '.daf-toast-head{display:flex;justify-content:space-between;align-items:center;gap:8px}' +
+    '.daf-toast-title{font-weight:600;color:#ffb347}' +
+    '.daf-toast-x{cursor:pointer;color:#9aa0aa;padding:0 4px;font-size:12px}' +
+    '.daf-toast-x:hover{color:#fff}' +
+    '.daf-toast-body{margin-top:2px;color:#cfd3da;word-break:break-all}' +
+    '.daf-toast-bar{position:absolute;left:0;bottom:0;height:2px;width:100%;background:#67c23a;transform-origin:left center}' +
+    '.daf-toast.error .daf-toast-bar{background:#f56c6c}.daf-toast.warn .daf-toast-bar{background:#e6a23c}'
   );
 
   /* ==========================================================================
@@ -1913,7 +2087,10 @@
   function registerMenus() {
     if (typeof GM_registerMenuCommand !== 'function') return;
     try {
-      GM_registerMenuCommand('bangbang-auto：打开面板', () => buildPanel());
+      GM_registerMenuCommand('bangbang-auto：打开面板', () => {
+        state.settings.panelOpen = true; saveSettings(state.settings);
+        buildPanel(); applyPanelVisibility();
+      });
       GM_registerMenuCommand('bangbang-auto：启动/停止 自动钓鱼', () => { state.fishingRunning ? stopFishing() : startFishing(); buildPanel(); });
       GM_registerMenuCommand('bangbang-auto：立即检查图鉴并领取', () => manualGuideCheck());
       GM_registerMenuCommand('bangbang-auto：立即购买中级鱼饵', () => manualBuyBait());
@@ -1943,6 +2120,9 @@
     updateButtons();
     log('bangbang-auto 已加载。直播间自动钓鱼：' + (state.settings.fishing.autoStartOnRoom ? '是' : '否') +
         '；建议先用「验证数据抓取」按钮做一次自检');
+    injectEntryIcon();
+    // 页面重绘可能清掉入口图标：低频补回（getElementById 开销极小）
+    setInterval(injectEntryIcon, 5000);
     if (state.settings.fishing.autoStartOnRoom) {
       // 等真实房间号解析出来再启动（靓号房间可能延迟几秒）
       let tries = 0;
