@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         邦邦的乱炖锅
 // @namespace    local.bangbang.auto
-// @version      0.5.9
+// @version      0.5.10
 // @description  1) 斗鱼粉丝钓鱼：直播间窗口自动抛竿/收杆（收杆失败自动重试），自动选择鱼竿/鱼饵，可选自动购买中级鱼饵（鱼翅不足自动停止），可选自动领取本房图鉴/我的图鉴奖励（陪伴印章）；2) 全民星推荐：自动寻找有金币的直播间，跳转挂机（仅工作页自动暂停视频，不影响你正在看的直播间）并按服务端时机自适应领取红包，领完自动关闭直播间。保守节奏防封：单工作页、请求间隔≥10秒、随机抖动、可单次领取。
 // @author       local
 // @license      MIT
@@ -24,7 +24,7 @@
   'use strict';
 
   const SCRIPT_NAME = '邦邦的乱炖锅';
-  const SCRIPT_VER = '0.5.9';
+  const SCRIPT_VER = '0.5.10';
 
   /* ==========================================================================
    * 常量
@@ -456,6 +456,7 @@
     bootAt: 0,
     castBackoffUntil: 0,
     forbidWarned: false,
+    itemOptsLogged: false,
   };
 
   /* 今日已购买鱼饵次数（按天持久化） */
@@ -618,6 +619,24 @@
     };
     fill('dafRodChoice', state.settings.fishing.rodOptions, 'rodChoice');
     fill('dafBaitChoice', state.settings.fishing.baitOptions, 'baitChoice');
+  }
+
+  /* 主动拉取首页数据，填充鱼竿/鱼饵下拉（不依赖钓鱼是否运行） */
+  async function loadItemOptions() {
+    const rid = getRoomId();
+    if (!rid) return;
+    try {
+      const r = await pageFetch(CFG.HOMEPAGE + '?rid=' + rid + '&opt=1');
+      const d = r.json && Number(r.json.error) === 0 ? r.json.data : null;
+      if (!d) return;
+      refreshItemOptions(d);
+      refreshChoiceSelects();
+      if (!state.itemOptsLogged && (state.settings.fishing.rodOptions.length || state.settings.fishing.baitOptions.length)) {
+        state.itemOptsLogged = true;
+        log('[钓鱼] 鱼竿列表: ' + (state.settings.fishing.rodOptions.map((o) => o.name + '(' + o.id + ')').join('、') || '无'), 'info');
+        log('[钓鱼] 鱼饵列表: ' + (state.settings.fishing.baitOptions.map((o) => o.name + '(' + o.id + ')').join('、') || '无'), 'info');
+      }
+    } catch (e) {}
   }
   function baitStockInfo(b) {
     for (const k of ['num', 'count', 'remain', 'stock', 'left', 'amount', 'baitNum', 'remainNum', 'total', 'quantity']) {
@@ -1260,6 +1279,7 @@
     state.lastGuideCheck = Date.now();
     log('[钓鱼] 自动钓鱼已启动（模式: ' + state.settings.fishing.mode + '）');
     loadFishNames();
+    loadItemOptions();
     clearTimeout(fishTimer);
     fishingLoop();
     updateButtons();
@@ -2000,6 +2020,7 @@
         '</select></div>' +
         '<div class="daf-row"><label>鱼竿（具体类型）</label><select id="dafRodChoice"><option value="">自动选择</option></select></div>' +
         '<div class="daf-row"><label>鱼饵（具体类型）</label><select id="dafBaitChoice"><option value="">自动选择</option></select></div>' +
+        '<div class="daf-row"><button id="dafRefreshItems" class="daf-btn ghost">刷新鱼竿/鱼饵列表</button></div>' +
         '<div class="daf-stats">今日：抛竿 <b id="dafFishCasts">0</b> 次 · 钓得 <b id="dafFishCount">0</b> 条 · <b id="dafFishWeight">0</b> 斤</div>' +
       '</div>' +
       '<div class="daf-view" data-view="star" style="display:none">' +
@@ -2060,6 +2081,7 @@
         panel.querySelectorAll('.daf-view').forEach((v) => { v.style.display = 'none'; });
         const view = panel.querySelector('.daf-view[data-view="' + t.dataset.tab + '"]');
         if (view) view.style.display = '';
+        if (t.dataset.tab === 'fish') loadItemOptions();
       });
     });
 
@@ -2080,11 +2102,14 @@
     panel.querySelector('#dafFishMode').addEventListener('change', () => { state.settings.fishing.mode = panel.querySelector('#dafFishMode').value; saveSettings(state.settings); });
     panel.querySelector('#dafRodChoice').addEventListener('change', () => { state.settings.fishing.rodChoice = panel.querySelector('#dafRodChoice').value; saveSettings(state.settings); });
     panel.querySelector('#dafBaitChoice').addEventListener('change', () => { state.settings.fishing.baitChoice = panel.querySelector('#dafBaitChoice').value; saveSettings(state.settings); });
+    panel.querySelector('#dafRefreshItems').addEventListener('click', () => { state.itemOptsLogged = false; loadItemOptions(); });
     panel.querySelector('#dafCapture').addEventListener('change', () => { state.settings.capture = panel.querySelector('#dafCapture').checked; saveSettings(state.settings); });
     panel.querySelector('#dafCaptureAll').addEventListener('change', () => { state.settings.captureAll = panel.querySelector('#dafCaptureAll').checked; saveSettings(state.settings); });
 
     syncUIFromSettings();
     applyPanelVisibility();
+    // 面板首次打开时主动拉取鱼竿/鱼饵列表（不依赖钓鱼是否已启动）
+    if (!state.settings.fishing.rodOptions.length && !state.settings.fishing.baitOptions.length) loadItemOptions();
   }
 
   function syncUIFromSettings() {
