@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         邦邦的乱炖锅
 // @namespace    local.bangbang.auto
-// @version      0.5.15
+// @version      0.5.16
 // @description  1) 斗鱼粉丝钓鱼：直播间窗口自动抛竿/收杆（收杆失败自动重试），自动选择鱼竿/鱼饵，可选自动购买中级鱼饵（鱼翅不足自动停止），可选自动领取本房图鉴/我的图鉴奖励（陪伴印章）；2) 全民星推荐：自动寻找有金币的直播间，跳转挂机（仅工作页自动暂停视频，不影响你正在看的直播间）并按服务端时机自适应领取红包，领完自动关闭直播间。保守节奏防封：单工作页、请求间隔≥10秒、随机抖动、可单次领取。
 // @author       local
 // @license      MIT
@@ -24,7 +24,7 @@
   'use strict';
 
   const SCRIPT_NAME = '邦邦的乱炖锅';
-  const SCRIPT_VER = '0.5.15';
+  const SCRIPT_VER = '0.5.16';
 
   /* ==========================================================================
    * 常量
@@ -221,19 +221,23 @@
       after = getCcnSync();
     }
     if (!after || after === '1') {
-      // 3) 最后手段：后台打开一次钓鱼页面，让页面自身完成令牌下发，15 秒后自动关闭
+      // 3) 最后手段：后台打开一次钓鱼页面，让页面自身完成令牌下发，随后轮询等令牌
       if (Date.now() - state.lastTokenTabAt >= 5 * 60 * 1000) {
         state.lastTokenTabAt = Date.now();
-        log('[钓鱼] 后台打开一次钓鱼页面尝试补发令牌（15 秒后自动关闭）…', 'info');
+        log('[钓鱼] 后台打开一次钓鱼页面尝试补发令牌（自动关闭）…', 'info');
         const url = 'https://www.douyu.com/pages/fish-act/mine?rid=' + rid + '&daf_worker=1';
         try {
           if (typeof GM_openInTab === 'function') GM_openInTab(url, { active: false, setParent: true });
           else window.open(url, '_blank');
         } catch (e) {}
-        // 让工作页 15 秒后自关（关闭信号带未来时间戳）
-        try { GM_setValue(closeSigKey(rid), { rid: rid, ts: Date.now() + 15000 }); } catch (e) {}
-        await sleep(16000);
-        after = getCcnSync();
+        // 让工作页 30 秒后自关（关闭信号带未来时间戳）
+        try { GM_setValue(closeSigKey(rid), { rid: rid, ts: Date.now() + 30000 }); } catch (e) {}
+        // 每 3 秒轮询一次，最多 25 秒，令牌到位即继续
+        for (let i = 0; i < 9; i++) {
+          await sleep(3000);
+          after = getCcnSync();
+          if (after && after !== '1') break;
+        }
       }
     }
     if (after && after !== '1') {
