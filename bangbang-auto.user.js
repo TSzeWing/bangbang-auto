@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         邦邦的乱炖锅
 // @namespace    local.bangbang.auto
-// @version      0.5.14
+// @version      0.5.15
 // @description  1) 斗鱼粉丝钓鱼：直播间窗口自动抛竿/收杆（收杆失败自动重试），自动选择鱼竿/鱼饵，可选自动购买中级鱼饵（鱼翅不足自动停止），可选自动领取本房图鉴/我的图鉴奖励（陪伴印章）；2) 全民星推荐：自动寻找有金币的直播间，跳转挂机（仅工作页自动暂停视频，不影响你正在看的直播间）并按服务端时机自适应领取红包，领完自动关闭直播间。保守节奏防封：单工作页、请求间隔≥10秒、随机抖动、可单次领取。
 // @author       local
 // @license      MIT
@@ -24,7 +24,7 @@
   'use strict';
 
   const SCRIPT_NAME = '邦邦的乱炖锅';
-  const SCRIPT_VER = '0.5.14';
+  const SCRIPT_VER = '0.5.15';
 
   /* ==========================================================================
    * 常量
@@ -96,10 +96,10 @@
   function getCcnSync() {
     const c = readCookie('acf_ccn');
     if (c && c !== '1') return c;
-    // 兜底：从页面内嵌脚本里提取真实 ccn（直播间页面常内嵌 ctn/acf_ccn 赋值）
+    // 兜底：从页面内嵌脚本里提取真实 ccn（直播间页面常内嵌 ctn/acf_ccn/ccn 赋值）
     try {
       const src = Array.from(document.scripts || []).map((s) => s.textContent || '').join('\n');
-      const m = src.match(/(?:ctn|acf_ccn)\s*[:=]\s*["']?([0-9a-fA-F]{16,64})["']?/);
+      const m = src.match(/(?:ctn|acf_ccn|ccn)\s*[:=]\s*["']?([0-9a-fA-F]{16,64})["']?/);
       if (m) return m[1];
     } catch (e) {}
     return c || '1';
@@ -210,18 +210,38 @@
     const cur = getCcnSync();
     if (cur && cur !== '1') return cur;
     const rid = getRoomId() || '9999';
-    // 1) 钓鱼场“进入”请求（homePage?opt=0）会随响应下发 acf_ccn（官方钓鱼页就是这么拿令牌的）
-    try { await pageFetch(CFG.HOMEPAGE + '?rid=' + rid + '&opt=0'); } catch (e) {}
+    // 1) 钓鱼场“进入”请求（homePage?opt=0，带钓鱼页 Referer），官方钓鱼页靠它下发 acf_ccn
+    try {
+      await pageFetch(CFG.HOMEPAGE + '?rid=' + rid + '&opt=0', { headers: { Referer: 'https://www.douyu.com/pages/fish-act/mine?rid=' + rid } });
+    } catch (e) {}
     let after = getCcnSync();
     if (!after || after === '1') {
       // 2) 通用 CSRF 补发接口
       try { await pageFetch(CFG.CSRF_COOKIE); } catch (e) {}
       after = getCcnSync();
     }
+    if (!after || after === '1') {
+      // 3) 最后手段：后台打开一次钓鱼页面，让页面自身完成令牌下发，15 秒后自动关闭
+      if (Date.now() - state.lastTokenTabAt >= 5 * 60 * 1000) {
+        state.lastTokenTabAt = Date.now();
+        log('[钓鱼] 后台打开一次钓鱼页面尝试补发令牌（15 秒后自动关闭）…', 'info');
+        const url = 'https://www.douyu.com/pages/fish-act/mine?rid=' + rid + '&daf_worker=1';
+        try {
+          if (typeof GM_openInTab === 'function') GM_openInTab(url, { active: false, setParent: true });
+          else window.open(url, '_blank');
+        } catch (e) {}
+        // 让工作页 15 秒后自关（关闭信号带未来时间戳）
+        try { GM_setValue(closeSigKey(rid), { rid: rid, ts: Date.now() + 15000 }); } catch (e) {}
+        await sleep(16000);
+        after = getCcnSync();
+      }
+    }
     if (after && after !== '1') {
       log('[钓鱼] 已获取有效登录令牌（ctn=' + maskToken(after) + '）', 'success');
     } else {
-      log('[钓鱼] 未获取到有效登录令牌（acf_ccn 缺失）：钓鱼接口会被风控拒绝。请打开一次钓鱼页面或重新登录斗鱼后再试', 'warn');
+      log('[钓鱼] 未获取到有效登录令牌（acf_ccn 缺失）。诊断：acf_uid=' + (readCookie('acf_uid') ? '有' : '无') +
+          '，acf_ct=' + (readCookie('acf_ct') ? '有' : '无') + '，acf_ccn=' + (readCookie('acf_ccn') ? maskToken(readCookie('acf_ccn')) : '无') +
+          '。请手动打开一次钓鱼页面或重新登录斗鱼', 'warn');
     }
     return after || '1';
   }
@@ -515,6 +535,7 @@
     itemOptsLogged: false,
     rodTryAt: 0,
     rodWarned: false,
+    lastTokenTabAt: 0,
   };
 
   /* 今日已购买鱼饵次数（按天持久化） */
@@ -2354,7 +2375,7 @@
           while (Date.now() < target) {
             let sig = null;
             try { sig = GM_getValue(closeSigKey(myRid), null); } catch (e) {}
-            if (sig && String(sig.rid) === myRid) return;
+            if (sig && String(sig.rid) === myRid && Date.now() >= Number(sig.ts || 0)) return;
             await sleep(1000);
           }
           last = Date.now();
@@ -2393,7 +2414,7 @@
     const iv = setInterval(() => {
       let sig = null;
       try { sig = GM_getValue(closeSigKey(myRid), null); } catch (e) {}
-      if (sig && sig.rid && String(sig.rid) === myRid) {
+      if (sig && sig.rid && String(sig.rid) === myRid && Date.now() >= Number(sig.ts || 0)) {
         tryClose();
         clearInterval(iv);
       }
