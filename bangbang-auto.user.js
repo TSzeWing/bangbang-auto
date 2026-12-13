@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         邦邦的乱炖锅
 // @namespace    local.bangbang.auto
-// @version      0.5.13
+// @version      0.5.14
 // @description  1) 斗鱼粉丝钓鱼：直播间窗口自动抛竿/收杆（收杆失败自动重试），自动选择鱼竿/鱼饵，可选自动购买中级鱼饵（鱼翅不足自动停止），可选自动领取本房图鉴/我的图鉴奖励（陪伴印章）；2) 全民星推荐：自动寻找有金币的直播间，跳转挂机（仅工作页自动暂停视频，不影响你正在看的直播间）并按服务端时机自适应领取红包，领完自动关闭直播间。保守节奏防封：单工作页、请求间隔≥10秒、随机抖动、可单次领取。
 // @author       local
 // @license      MIT
@@ -24,7 +24,7 @@
   'use strict';
 
   const SCRIPT_NAME = '邦邦的乱炖锅';
-  const SCRIPT_VER = '0.5.13';
+  const SCRIPT_VER = '0.5.14';
 
   /* ==========================================================================
    * 常量
@@ -93,7 +93,17 @@
     if (!m) return '';
     try { return decodeURIComponent(m[1]); } catch (e) { return m[1]; }
   }
-  function getCcnSync() { return readCookie('acf_ccn') || '1'; }
+  function getCcnSync() {
+    const c = readCookie('acf_ccn');
+    if (c && c !== '1') return c;
+    // 兜底：从页面内嵌脚本里提取真实 ccn（直播间页面常内嵌 ctn/acf_ccn 赋值）
+    try {
+      const src = Array.from(document.scripts || []).map((s) => s.textContent || '').join('\n');
+      const m = src.match(/(?:ctn|acf_ccn)\s*[:=]\s*["']?([0-9a-fA-F]{16,64})["']?/);
+      if (m) return m[1];
+    } catch (e) {}
+    return c || '1';
+  }
 
   function getRoomId() {
     const q = new URLSearchParams(location.search);
@@ -195,30 +205,37 @@
     if (j && (String(j.error) === 'Forbidden' || /csrf|forbidden/i.test(String(j.message || '')))) return true;
     return false;
   }
-  /* 带 csrf 自动刷新的 POST：令牌失效（403/csrf auth failed）时刷新 acf_ccn 并重试一次 */
+  /* 启动钓鱼前确保 acf_ccn 有效（缺失/为占位值 1 时依次尝试补发） */
+  async function ensureCcnFresh() {
+    const cur = getCcnSync();
+    if (cur && cur !== '1') return cur;
+    const rid = getRoomId() || '9999';
+    // 1) 钓鱼场“进入”请求（homePage?opt=0）会随响应下发 acf_ccn（官方钓鱼页就是这么拿令牌的）
+    try { await pageFetch(CFG.HOMEPAGE + '?rid=' + rid + '&opt=0'); } catch (e) {}
+    let after = getCcnSync();
+    if (!after || after === '1') {
+      // 2) 通用 CSRF 补发接口
+      try { await pageFetch(CFG.CSRF_COOKIE); } catch (e) {}
+      after = getCcnSync();
+    }
+    if (after && after !== '1') {
+      log('[钓鱼] 已获取有效登录令牌（ctn=' + maskToken(after) + '）', 'success');
+    } else {
+      log('[钓鱼] 未获取到有效登录令牌（acf_ccn 缺失）：钓鱼接口会被风控拒绝。请打开一次钓鱼页面或重新登录斗鱼后再试', 'warn');
+    }
+    return after || '1';
+  }
+  /* 带 csrf 自动刷新的 POST：令牌失效（403/csrf auth failed）时补发令牌并重试一次 */
   async function postWithCsrfRetry(url, makeBody, rid) {
     let body = makeBody();
     let r = await pageFetch(url, { method: 'POST', headers: formHeadersFor(rid), body });
     if (isCsrfFail(r)) {
-      log('[钓鱼] 请求被拒（csrf auth failed，当前 ctn=' + maskToken(getCcnSync()) + '），刷新登录令牌后重试一次', 'warn');
-      try { await pageFetch(CFG.CSRF_COOKIE); } catch (e) {}
-      body = makeBody(); // 重新读取刷新后的 acf_ccn
+      log('[钓鱼] 请求被拒（csrf auth failed，当前 ctn=' + maskToken(getCcnSync()) + '），尝试补发登录令牌后重试一次', 'warn');
+      await ensureCcnFresh();
+      body = makeBody(); // 重新读取补发后的令牌
       r = await pageFetch(url, { method: 'POST', headers: formHeadersFor(rid), body });
     }
     return r;
-  }
-  /* 启动钓鱼前确保 acf_ccn 有效（缺失/为占位值 1 时先请求补发） */
-  async function ensureCcnFresh() {
-    const cur = getCcnSync();
-    if (cur && cur !== '1') return cur;
-    try { await pageFetch(CFG.CSRF_COOKIE); } catch (e) {}
-    const after = getCcnSync();
-    if (after && after !== '1') {
-      log('[钓鱼] 已刷新登录令牌（ctn=' + maskToken(after) + '）', 'success');
-    } else {
-      log('[钓鱼] 未获取到有效登录令牌（acf_ccn），钓鱼接口可能被风控拒绝，请刷新页面或重新登录', 'warn');
-    }
-    return after || '1';
   }
 
   /* ==========================================================================
@@ -1055,8 +1072,8 @@
     if (!j) {
       if (r.status === 403 || /forbidden/i.test(String(r.error || ''))) {
         state.castBackoffUntil = Date.now() + 20000;
-        try { await pageFetch(CFG.CSRF_COOKIE); } catch (e) {}
-        log('[钓鱼] 收杆被拒绝(HTTP 403)，已刷新登录凭证，暂停 20 秒后自动重试', 'warn');
+        try { await ensureCcnFresh(); } catch (e) {}
+        log('[钓鱼] 收杆被拒绝(HTTP 403)，已尝试补发登录令牌，暂停 20 秒后自动重试', 'warn');
       } else {
         log('[钓鱼] 收杆接口无响应: ' + (r.error || ('HTTP ' + r.status)), 'error');
       }
@@ -1066,9 +1083,9 @@
       state.castBackoffUntil = Date.now() + 20000;
       if (!state.forbidWarned) {
         state.forbidWarned = true;
-        log('[钓鱼] 收杆被风控拒绝（error=Forbidden）：已刷新登录凭证，20 秒后自动重试', 'warn');
+        log('[钓鱼] 收杆被风控拒绝（error=Forbidden）：已尝试补发登录令牌，20 秒后自动重试', 'warn');
       }
-      try { await pageFetch(CFG.CSRF_COOKIE); } catch (e) {}
+      try { await ensureCcnFresh(); } catch (e) {}
       return false;
     }
     if (Number(j.error) !== 0) {
@@ -1128,8 +1145,8 @@
     if (!j) {
       if (r.status === 403 || /forbidden/i.test(String(r.error || ''))) {
         state.castBackoffUntil = Date.now() + 20000;
-        try { await pageFetch(CFG.CSRF_COOKIE); } catch (e) {}
-        log('[钓鱼] 抛竿被拒绝(HTTP 403)，已刷新登录凭证，暂停 20 秒后自动重试', 'warn');
+        try { await ensureCcnFresh(); } catch (e) {}
+        log('[钓鱼] 抛竿被拒绝(HTTP 403)，已尝试补发登录令牌，暂停 20 秒后自动重试', 'warn');
       } else {
         log('[钓鱼] 抛竿接口无响应: ' + (r.error || ('HTTP ' + r.status)), 'error');
       }
@@ -1146,9 +1163,9 @@
       state.castBackoffUntil = Date.now() + 20000;
       if (!state.forbidWarned) {
         state.forbidWarned = true;
-        log('[钓鱼] 抛竿被风控拒绝（error=Forbidden）：已刷新登录凭证，20 秒后自动重试；若持续出现，请隔几分钟手动抛一次或检查账号状态', 'warn');
+        log('[钓鱼] 抛竿被风控拒绝（error=Forbidden）：已尝试补发登录令牌，20 秒后自动重试；若持续出现，请打开一次钓鱼页面或重新登录斗鱼', 'warn');
       }
-      try { await pageFetch(CFG.CSRF_COOKIE); } catch (e) {}
+      try { await ensureCcnFresh(); } catch (e) {}
       return;
     }
     if (Number(j.error) === 1005003) {
