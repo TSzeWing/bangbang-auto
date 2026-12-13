@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         邦邦的乱炖锅
 // @namespace    local.bangbang.auto
-// @version      0.5.12
+// @version      0.5.13
 // @description  1) 斗鱼粉丝钓鱼：直播间窗口自动抛竿/收杆（收杆失败自动重试），自动选择鱼竿/鱼饵，可选自动购买中级鱼饵（鱼翅不足自动停止），可选自动领取本房图鉴/我的图鉴奖励（陪伴印章）；2) 全民星推荐：自动寻找有金币的直播间，跳转挂机（仅工作页自动暂停视频，不影响你正在看的直播间）并按服务端时机自适应领取红包，领完自动关闭直播间。保守节奏防封：单工作页、请求间隔≥10秒、随机抖动、可单次领取。
 // @author       local
 // @license      MIT
@@ -24,7 +24,7 @@
   'use strict';
 
   const SCRIPT_NAME = '邦邦的乱炖锅';
-  const SCRIPT_VER = '0.5.12';
+  const SCRIPT_VER = '0.5.13';
 
   /* ==========================================================================
    * 常量
@@ -181,6 +181,45 @@
   const FORM_H = { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8', 'Accept': 'application/json, text/plain, */*' };
   /* 钓鱼写操作带上当前房间的 Referer（与官方前端一致，减少被风控拒绝的概率） */
   const formHeadersFor = (rid) => Object.assign({}, FORM_H, { Referer: 'https://www.douyu.com/' + (rid || '') });
+
+  function maskToken(t) {
+    t = String(t || '');
+    if (t.length > 8) return t.slice(0, 4) + '…' + t.slice(-4);
+    return t || '空';
+  }
+  /* csrf 校验失败的判定：HTTP 403，或响应为 Forbidden/csrf 字样 */
+  function isCsrfFail(r) {
+    if (!r) return false;
+    if (Number(r.status) === 403) return true;
+    const j = r.json;
+    if (j && (String(j.error) === 'Forbidden' || /csrf|forbidden/i.test(String(j.message || '')))) return true;
+    return false;
+  }
+  /* 带 csrf 自动刷新的 POST：令牌失效（403/csrf auth failed）时刷新 acf_ccn 并重试一次 */
+  async function postWithCsrfRetry(url, makeBody, rid) {
+    let body = makeBody();
+    let r = await pageFetch(url, { method: 'POST', headers: formHeadersFor(rid), body });
+    if (isCsrfFail(r)) {
+      log('[钓鱼] 请求被拒（csrf auth failed，当前 ctn=' + maskToken(getCcnSync()) + '），刷新登录令牌后重试一次', 'warn');
+      try { await pageFetch(CFG.CSRF_COOKIE); } catch (e) {}
+      body = makeBody(); // 重新读取刷新后的 acf_ccn
+      r = await pageFetch(url, { method: 'POST', headers: formHeadersFor(rid), body });
+    }
+    return r;
+  }
+  /* 启动钓鱼前确保 acf_ccn 有效（缺失/为占位值 1 时先请求补发） */
+  async function ensureCcnFresh() {
+    const cur = getCcnSync();
+    if (cur && cur !== '1') return cur;
+    try { await pageFetch(CFG.CSRF_COOKIE); } catch (e) {}
+    const after = getCcnSync();
+    if (after && after !== '1') {
+      log('[钓鱼] 已刷新登录令牌（ctn=' + maskToken(after) + '）', 'success');
+    } else {
+      log('[钓鱼] 未获取到有效登录令牌（acf_ccn），钓鱼接口可能被风控拒绝，请刷新页面或重新登录', 'warn');
+    }
+    return after || '1';
+  }
 
   /* ==========================================================================
    * 动态 CSRF（星推荐领取用）
@@ -714,10 +753,10 @@
     let tpl = null;
     try { tpl = GM_getValue(K.LEARN_ROD, null); } catch (e) {}
     const rid = getRoomId();
-    let body;
-    if (tpl && tpl.body) body = buildReplayBody(tpl, rid, rod.id != null ? rod.id : rod.rodId);
-    else body = new URLSearchParams({ ctn: getCcnSync(), rid: rid, rodId: String(rod.id != null ? rod.id : rod.rodId) }).toString();
-    const r = await pageFetch(CFG.USEROD, { method: 'POST', headers: formHeadersFor(rid), body });
+    const r = await postWithCsrfRetry(CFG.USEROD, () => {
+      if (tpl && tpl.body) return buildReplayBody(tpl, rid, rod.id != null ? rod.id : rod.rodId);
+      return new URLSearchParams({ ctn: getCcnSync(), rid: rid, rodId: String(rod.id != null ? rod.id : rod.rodId) }).toString();
+    }, rid);
     const j = r.json;
     if (j && Number(j.error) === 0) {
       log('[钓鱼] 已切换鱼竿: ' + rodName(rod));
@@ -731,14 +770,12 @@
     const rid = getRoomId();
     let tpl = null;
     try { tpl = GM_getValue(K.LEARN_BAIT, null); } catch (e) {}
-    let url = CFG.CHANGEBAIT, body;
-    if (tpl && tpl.body) {
-      url = tpl.url || CFG.CHANGEBAIT;
-      body = buildReplayBody(tpl, rid, bait.id != null ? bait.id : bait.baitId);
-    } else {
-      body = new URLSearchParams({ ctn: getCcnSync(), rid: rid, baitId: String(bait.id != null ? bait.id : bait.baitId) }).toString();
-    }
-    const r = await pageFetch(url, { method: 'POST', headers: formHeadersFor(rid), body });
+    let url = CFG.CHANGEBAIT;
+    if (tpl && tpl.body) url = tpl.url || CFG.CHANGEBAIT;
+    const r = await postWithCsrfRetry(url, () => {
+      if (tpl && tpl.body) return buildReplayBody(tpl, rid, bait.id != null ? bait.id : bait.baitId);
+      return new URLSearchParams({ ctn: getCcnSync(), rid: rid, baitId: String(bait.id != null ? bait.id : bait.baitId) }).toString();
+    }, rid);
     if (r.json && Number(r.json.error) === 0) {
       log('[钓鱼] 已切换鱼饵: ' + baitName(bait));
       return true;
@@ -1013,8 +1050,7 @@
   async function reelIn(retriesLeft) {
     retriesLeft = (retriesLeft === undefined) ? 2 : retriesLeft;
     const rid = getRoomId();
-    const body = new URLSearchParams({ ctn: getCcnSync(), rid: rid }).toString();
-    const r = await pageFetch(CFG.REELIN, { method: 'POST', headers: formHeadersFor(rid), body });
+    const r = await postWithCsrfRetry(CFG.REELIN, () => new URLSearchParams({ ctn: getCcnSync(), rid: rid }).toString(), rid);
     const j = r.json;
     if (!j) {
       if (r.status === 403 || /forbidden/i.test(String(r.error || ''))) {
@@ -1086,8 +1122,8 @@
     const bait = await ensureBait(data);
     if (!bait) return;
     const rid = getRoomId();
-    const body = new URLSearchParams({ ctn: getCcnSync(), rid: rid, baitId: String(bait.id != null ? bait.id : bait.baitId), ver: '1.1' }).toString();
-    const r = await pageFetch(CFG.FISHING, { method: 'POST', headers: formHeadersFor(rid), body });
+    const r = await postWithCsrfRetry(CFG.FISHING, () =>
+      new URLSearchParams({ ctn: getCcnSync(), rid: rid, baitId: String(bait.id != null ? bait.id : bait.baitId), ver: '1.1' }).toString(), rid);
     const j = r.json;
     if (!j) {
       if (r.status === 403 || /forbidden/i.test(String(r.error || ''))) {
@@ -1169,12 +1205,11 @@
     const fishId = it.fishId != null ? it.fishId : it.id;
     const type = it.type != null ? it.type : combo.type;
     const period = it.period != null ? it.period : combo.period;
-    const body = new URLSearchParams({
+    const r = await postWithCsrfRetry(CFG.TAKEACC, () => new URLSearchParams({
       ctn: getCcnSync(), count: '1',
       type: String(type), period: String(period),
       accType: String(accType), fishId: String(fishId), rid: rid,
-    }).toString();
-    const r = await pageFetch(CFG.TAKEACC, { method: 'POST', headers: FORM_H, body });
+    }).toString(), rid);
     const j = r.json;
     if (j && Number(j.error) === 0) {
       log('[图鉴] ✅ 领取成功（' + combo.label + '，' + (it.name || ('fishId=' + fishId)) + '）', 'success');
@@ -1314,6 +1349,7 @@
     log('[钓鱼] 自动钓鱼已启动（模式: ' + state.settings.fishing.mode + '）');
     loadFishNames();
     loadItemOptions();
+    ensureCcnFresh(); // 启动时确保登录令牌有效（acf_ccn 过期会导致 csrf auth failed）
     clearTimeout(fishTimer);
     fishingLoop();
     updateButtons();
