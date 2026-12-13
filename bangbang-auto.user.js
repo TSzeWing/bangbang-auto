@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         邦邦的乱炖锅
 // @namespace    local.bangbang.auto
-// @version      0.5.11
+// @version      0.5.12
 // @description  1) 斗鱼粉丝钓鱼：直播间窗口自动抛竿/收杆（收杆失败自动重试），自动选择鱼竿/鱼饵，可选自动购买中级鱼饵（鱼翅不足自动停止），可选自动领取本房图鉴/我的图鉴奖励（陪伴印章）；2) 全民星推荐：自动寻找有金币的直播间，跳转挂机（仅工作页自动暂停视频，不影响你正在看的直播间）并按服务端时机自适应领取红包，领完自动关闭直播间。保守节奏防封：单工作页、请求间隔≥10秒、随机抖动、可单次领取。
 // @author       local
 // @license      MIT
@@ -24,7 +24,7 @@
   'use strict';
 
   const SCRIPT_NAME = '邦邦的乱炖锅';
-  const SCRIPT_VER = '0.5.11';
+  const SCRIPT_VER = '0.5.12';
 
   /* ==========================================================================
    * 常量
@@ -619,18 +619,20 @@
   }
   function refreshChoiceSelects() {
     if (!panel) return;
-    const fill = (selId, opts, choiceKey) => {
+    const fill = (selId, opts, choiceKey, extra) => {
       const sel = panel.querySelector('#' + selId);
       if (!sel) return;
       const current = String(state.settings.fishing[choiceKey] || '');
       let html = '<option value="">自动选择</option>';
+      if (extra) html += extra;
       for (const o of opts) {
         html += '<option value="' + String(o.id).replace(/"/g, '') + '"' +
           (current === o.id ? ' selected' : '') + '>' + (o.name || o.id) + '（ID:' + o.id + '）</option>';
       }
       sel.innerHTML = html;
     };
-    fill('dafRodChoice', state.settings.fishing.rodOptions, 'rodChoice');
+    fill('dafRodChoice', state.settings.fishing.rodOptions, 'rodChoice',
+      '<option value="__default__"' + (String(state.settings.fishing.rodChoice || '') === '__default__' ? ' selected' : '') + '>使用默认鱼竿（不切换）</option>');
     fill('dafBaitChoice', state.settings.fishing.baitOptions, 'baitChoice');
   }
 
@@ -813,6 +815,8 @@
   }
 
   async function ensureRod(data) {
+    // 「使用默认鱼竿」：完全不管理鱼竿（不切换、不自动选择），保持当前装备不变
+    if (String(state.settings.fishing.rodChoice || '') === '__default__') return;
     const rods = getRods(data);
     if (!rods || !rods.length) return;
     const f = data.fishing || {};
