@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         邦邦的乱炖锅
 // @namespace    local.bangbang.auto
-// @version      0.5.10
+// @version      0.5.11
 // @description  1) 斗鱼粉丝钓鱼：直播间窗口自动抛竿/收杆（收杆失败自动重试），自动选择鱼竿/鱼饵，可选自动购买中级鱼饵（鱼翅不足自动停止），可选自动领取本房图鉴/我的图鉴奖励（陪伴印章）；2) 全民星推荐：自动寻找有金币的直播间，跳转挂机（仅工作页自动暂停视频，不影响你正在看的直播间）并按服务端时机自适应领取红包，领完自动关闭直播间。保守节奏防封：单工作页、请求间隔≥10秒、随机抖动、可单次领取。
 // @author       local
 // @license      MIT
@@ -24,7 +24,7 @@
   'use strict';
 
   const SCRIPT_NAME = '邦邦的乱炖锅';
-  const SCRIPT_VER = '0.5.10';
+  const SCRIPT_VER = '0.5.11';
 
   /* ==========================================================================
    * 常量
@@ -457,6 +457,8 @@
     castBackoffUntil: 0,
     forbidWarned: false,
     itemOptsLogged: false,
+    rodTryAt: 0,
+    rodWarned: false,
   };
 
   /* 今日已购买鱼饵次数（按天持久化） */
@@ -557,7 +559,11 @@
     return list[list.length - 1];
   }
 
-  const BAIT_NAMES = { 1: '普通鱼饵', 2: '中级鱼饵' };
+  /* 鱼饵 id → 名称映射（现网 baits 条目只有 id；来自活动配置：53=入门鱼饵 54=中级鱼饵 55=高级鱼饵） */
+  const BAIT_NAMES = { 1: '入门鱼饵', 2: '中级鱼饵', 3: '高级鱼饵' };
+  /* 鱼竿 id → 名称映射（活动配置 awardType 51） */
+  const ROD_NAMES = { 1: '大葱鱼竿', 2: '咸鱼竿', 3: '青竹鱼竿', 4: '红木鱼竿', 5: '螺骨溪流竿', 6: '疾风路亚竿', 7: '怒涛海钓竿', 8: '龙纹台钓竿' };
+
   function itemName(it) { return (it && (it.name || it.title)) || (it && it.id) || ''; }
   function baitName(b) {
     if (!b) return '';
@@ -565,6 +571,13 @@
     if (n) return String(n);
     const mapped = BAIT_NAMES[Number(b.id)];
     return mapped || String(b.id);
+  }
+  function rodName(r) {
+    if (!r) return '';
+    const n = r.name || r.title || r.rodName || '';
+    if (n) return String(n);
+    const mapped = ROD_NAMES[Number(r.id != null ? r.id : r.rodId)];
+    return mapped || ('鱼竿' + (r.id != null ? r.id : r.rodId));
   }
 
   function getBaits(data) {
@@ -585,7 +598,7 @@
     const rods = getRods(data) || [];
     const baits = getBaits(data) || [];
     const rodOpts = rods
-      .map((r) => ({ id: String(r.id != null ? r.id : r.rodId), name: itemName(r) || ('鱼竿' + (r.id != null ? r.id : r.rodId)) }))
+      .map((r) => ({ id: String(r.id != null ? r.id : r.rodId), name: rodName(r) }))
       .filter((o) => o.id && o.id !== 'undefined');
     const baitOpts = baits
       .map((b) => ({ id: String(b.id != null ? b.id : b.baitId), name: baitName(b) }))
@@ -705,7 +718,7 @@
     const r = await pageFetch(CFG.USEROD, { method: 'POST', headers: formHeadersFor(rid), body });
     const j = r.json;
     if (j && Number(j.error) === 0) {
-      log('[钓鱼] 已切换鱼竿: ' + (itemName(rod) || rod.id));
+      log('[钓鱼] 已切换鱼竿: ' + rodName(rod));
       return true;
     }
     log('[钓鱼] 切换鱼竿失败: ' + (j ? JSON.stringify(j) : r.error || '无响应'), 'warn');
@@ -802,26 +815,41 @@
   async function ensureRod(data) {
     const rods = getRods(data);
     if (!rods || !rods.length) return;
-    // 用户指定了具体鱼竿类型：直接用该鱼竿
+    const f = data.fishing || {};
+    const stat = Number(f.stat);
+    const inUse = rods.find((r) => r && (r.inUse || r.using));
     const choice = String(state.settings.fishing.rodChoice || '');
     if (choice) {
       const want = rods.find((r) => String(r.id != null ? r.id : r.rodId) === choice);
       if (want) {
-        if (!(want.inUse || want.using)) {
-          log('[钓鱼] 使用指定鱼竿: ' + (itemName(want) || want.id));
-          await useRod(want);
+        const curId = inUse ? String(inUse.id != null ? inUse.id : inUse.rodId) : '';
+        if (curId === choice) return; // 已是目标鱼竿
+        // 装备使用中（钓鱼中/刚收杆/风控退避）不能切换：等安全窗口（stat=0 空闲时）再自动切换
+        const canSwitch = stat === 0 && Date.now() >= state.castBackoffUntil && Date.now() - state.lastReelAt >= 3000;
+        if (!canSwitch) {
+          if (!state.rodWarned) {
+            state.rodWarned = true;
+            log('[钓鱼] 鱼竿将切换为「' + rodName(want) + '」，等本次钓鱼结束后自动切换', 'info');
+          }
+          return;
         }
+        if (Date.now() - state.rodTryAt < 10000) return; // 限频：安全窗口内最多 10 秒尝试一次
+        state.rodTryAt = Date.now();
+        log('[钓鱼] 切换鱼竿: ' + rodName(want));
+        const ok = await useRod(want);
+        if (ok) state.rodWarned = false;
         return;
       }
       log('[钓鱼] 未找到指定鱼竿（ID:' + choice + '），改用自动选择', 'warn');
     }
-    const inUse = rods.find((r) => r && (r.inUse || r.using));
     if (inUse) return;
     if (state.rodTried) return;
+    const canSwitch = stat === 0 && Date.now() >= state.castBackoffUntil;
+    if (!canSwitch) return;
     state.rodTried = true;
     const want = pickItem(rods, state.settings.fishing.rodPref);
     if (!want) return;
-    log('[钓鱼] 当前无使用中的鱼竿，尝试自动选择: ' + (itemName(want) || want.id));
+    log('[钓鱼] 当前无使用中的鱼竿，尝试自动选择: ' + rodName(want));
     const ok = await useRod(want);
     if (!ok) {
       log('[钓鱼] 自动选择鱼竿失败。建议开启「抓包学习」后手动切换一次鱼竿', 'warn');
@@ -1276,6 +1304,8 @@
     state.buyWarnedOnce = false;
     state.forbidWarned = false;
     state.castBackoffUntil = 0;
+    state.rodTryAt = 0;
+    state.rodWarned = false;
     state.lastGuideCheck = Date.now();
     log('[钓鱼] 自动钓鱼已启动（模式: ' + state.settings.fishing.mode + '）');
     loadFishNames();
