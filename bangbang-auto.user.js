@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         邦邦的乱炖锅
 // @namespace    local.bangbang.auto
-// @version      0.5.16
+// @version      0.5.17
 // @description  1) 斗鱼粉丝钓鱼：直播间窗口自动抛竿/收杆（收杆失败自动重试），自动选择鱼竿/鱼饵，可选自动购买中级鱼饵（鱼翅不足自动停止），可选自动领取本房图鉴/我的图鉴奖励（陪伴印章）；2) 全民星推荐：自动寻找有金币的直播间，跳转挂机（仅工作页自动暂停视频，不影响你正在看的直播间）并按服务端时机自适应领取红包，领完自动关闭直播间。保守节奏防封：单工作页、请求间隔≥10秒、随机抖动、可单次领取。
 // @author       local
 // @license      MIT
@@ -24,7 +24,7 @@
   'use strict';
 
   const SCRIPT_NAME = '邦邦的乱炖锅';
-  const SCRIPT_VER = '0.5.16';
+  const SCRIPT_VER = '0.5.17';
 
   /* ==========================================================================
    * 常量
@@ -205,49 +205,62 @@
     if (j && (String(j.error) === 'Forbidden' || /csrf|forbidden/i.test(String(j.message || '')))) return true;
     return false;
   }
+  /* 清除被其他插件写入的占位令牌 acf_ccn=1（它会挡住斗鱼下发真实令牌） */
+  function clearCcnCookie() {
+    try {
+      document.cookie = 'acf_ccn=; path=/; expires=Thu, 01 Jan 1970 00:00:00 GMT';
+      document.cookie = 'acf_ccn=; path=/; domain=.douyu.com; expires=Thu, 01 Jan 1970 00:00:00 GMT';
+    } catch (e) {}
+  }
+
   /* 启动钓鱼前确保 acf_ccn 有效（缺失/为占位值 1 时依次尝试补发） */
   async function ensureCcnFresh() {
-    const cur = getCcnSync();
+    let cur = getCcnSync();
     if (cur && cur !== '1') return cur;
+    // 占位值 1（多半是斗鱼助手/DouyuEx 的兜底写进去的）：先删掉，否则服务器不会再下发真令牌
+    if (readCookie('acf_ccn') === '1' || !readCookie('acf_ccn')) {
+      clearCcnCookie();
+    }
     const rid = getRoomId() || '9999';
     // 1) 钓鱼场“进入”请求（homePage?opt=0，带钓鱼页 Referer），官方钓鱼页靠它下发 acf_ccn
     try {
       await pageFetch(CFG.HOMEPAGE + '?rid=' + rid + '&opt=0', { headers: { Referer: 'https://www.douyu.com/pages/fish-act/mine?rid=' + rid } });
     } catch (e) {}
-    let after = getCcnSync();
-    if (!after || after === '1') {
+    cur = getCcnSync();
+    if (!cur || cur === '1') {
       // 2) 通用 CSRF 补发接口
       try { await pageFetch(CFG.CSRF_COOKIE); } catch (e) {}
-      after = getCcnSync();
+      cur = getCcnSync();
     }
-    if (!after || after === '1') {
+    if (!cur || cur === '1') {
       // 3) 最后手段：后台打开一次钓鱼页面，让页面自身完成令牌下发，随后轮询等令牌
       if (Date.now() - state.lastTokenTabAt >= 5 * 60 * 1000) {
         state.lastTokenTabAt = Date.now();
-        log('[钓鱼] 后台打开一次钓鱼页面尝试补发令牌（自动关闭）…', 'info');
+        log('[钓鱼] 已清除占位令牌，后台打开一次钓鱼页面补发真实令牌…', 'info');
         const url = 'https://www.douyu.com/pages/fish-act/mine?rid=' + rid + '&daf_worker=1';
         try {
           if (typeof GM_openInTab === 'function') GM_openInTab(url, { active: false, setParent: true });
           else window.open(url, '_blank');
         } catch (e) {}
-        // 让工作页 30 秒后自关（关闭信号带未来时间戳）
-        try { GM_setValue(closeSigKey(rid), { rid: rid, ts: Date.now() + 30000 }); } catch (e) {}
-        // 每 3 秒轮询一次，最多 25 秒，令牌到位即继续
-        for (let i = 0; i < 9; i++) {
+        // 让工作页 40 秒后自关（关闭信号带未来时间戳）
+        try { GM_setValue(closeSigKey(rid), { rid: rid, ts: Date.now() + 40000 }); } catch (e) {}
+        // 每 3 秒轮询一次，最多 35 秒；期间若再出现占位值 1 则再次清除
+        for (let i = 0; i < 12; i++) {
           await sleep(3000);
-          after = getCcnSync();
-          if (after && after !== '1') break;
+          if (readCookie('acf_ccn') === '1') clearCcnCookie();
+          cur = getCcnSync();
+          if (cur && cur !== '1') break;
         }
       }
     }
-    if (after && after !== '1') {
-      log('[钓鱼] 已获取有效登录令牌（ctn=' + maskToken(after) + '）', 'success');
+    if (cur && cur !== '1') {
+      log('[钓鱼] 已获取有效登录令牌（ctn=' + maskToken(cur) + '）', 'success');
     } else {
       log('[钓鱼] 未获取到有效登录令牌（acf_ccn 缺失）。诊断：acf_uid=' + (readCookie('acf_uid') ? '有' : '无') +
           '，acf_ct=' + (readCookie('acf_ct') ? '有' : '无') + '，acf_ccn=' + (readCookie('acf_ccn') ? maskToken(readCookie('acf_ccn')) : '无') +
           '。请手动打开一次钓鱼页面或重新登录斗鱼', 'warn');
     }
-    return after || '1';
+    return cur || '1';
   }
   /* 带 csrf 自动刷新的 POST：令牌失效（403/csrf auth failed）时补发令牌并重试一次 */
   async function postWithCsrfRetry(url, makeBody, rid) {
@@ -735,7 +748,7 @@
     } catch (e) {}
   }
   function baitStockInfo(b) {
-    for (const k of ['num', 'count', 'remain', 'stock', 'left', 'amount', 'baitNum', 'remainNum', 'total', 'quantity']) {
+    for (const k of ['cnt', 'num', 'count', 'remain', 'stock', 'left', 'amount', 'baitNum', 'remainNum', 'total', 'quantity']) {
       if (!b || b[k] === undefined || b[k] === null || b[k] === '') continue;
       const v = Number(b[k]);
       if (Number.isFinite(v)) return { value: v, known: true };
