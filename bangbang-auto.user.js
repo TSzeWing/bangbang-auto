@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         邦邦的乱炖锅
 // @namespace    local.bangbang.auto
-// @version      0.5.17
+// @version      0.5.18
 // @description  1) 斗鱼粉丝钓鱼：直播间窗口自动抛竿/收杆（收杆失败自动重试），自动选择鱼竿/鱼饵，可选自动购买中级鱼饵（鱼翅不足自动停止），可选自动领取本房图鉴/我的图鉴奖励（陪伴印章）；2) 全民星推荐：自动寻找有金币的直播间，跳转挂机（仅工作页自动暂停视频，不影响你正在看的直播间）并按服务端时机自适应领取红包，领完自动关闭直播间。保守节奏防封：单工作页、请求间隔≥10秒、随机抖动、可单次领取。
 // @author       local
 // @license      MIT
@@ -24,7 +24,7 @@
   'use strict';
 
   const SCRIPT_NAME = '邦邦的乱炖锅';
-  const SCRIPT_VER = '0.5.17';
+  const SCRIPT_VER = '0.5.18';
 
   /* ==========================================================================
    * 常量
@@ -72,7 +72,7 @@
                autoBuyBait: false, buyDailyCap: 3, midBaitId: 2, hookGiftId: 25008 },
     star: { autoStart: false, probeLimit: 12, maxAttempts: 5, prewarmMs: 4000,
             idlePollMs: 45000, dailyAction: 'wait', notifyOnClaim: false,
-            bagsPerRun: 0, dailyBagCap: 0, jitter: true,
+            bagsPerRun: 0, dailyBagCap: 0, jitter: true, minCoins: 10000,
             roomGapMin: 3000, roomGapMax: 8000, adaptivePollMs: 15000, maxWorkers: 5 },
     capture: false,
     captureAll: false,
@@ -1592,8 +1592,10 @@
     if (!list.length) { log('[星推荐] 广场当前没有带红包的候选房间'); return []; }
 
     const limit = Math.min(list.length, Math.max(1, Number(state.settings.star.probeLimit) || 12));
+    const minCoins = Math.max(0, Number(state.settings.star.minCoins) || 0);
     const ranked = [];
     const now = Date.now();
+    let skippedByCoins = 0;
     for (let i = 0; i < limit; i++) {
       const c = list[i];
       const crid = String(c && c.rid || '');
@@ -1608,15 +1610,22 @@
           .filter((b) => !state.starDoneBags.has(crid + ':' + b.id));
         for (const b of bags) {
           const s = summarizePrizes(b.prizeList);
+          // 金币门槛：只领取金币池 ≥ minCoins 的红包（0 = 不限）
+          if (minCoins > 0 && s.coins < minCoins) { skippedByCoins++; continue; }
           ranked.push({ rid: crid, anchor: d.anchorName || ('房间' + crid), bag: Object.assign({}, b, { rid: crid }), coins: s.coins, starlight: s.starlight, total: s.total, waitSec: Number(b.waitSec) || 90 });
         }
       } catch (e) {}
       await sleep(200);
     }
-    if (!ranked.length) { log('[星推荐] 探测 ' + limit + ' 个候选后没有可领取的新红包'); return []; }
+    if (!ranked.length) {
+      log('[星推荐] 探测 ' + limit + ' 个候选后没有可领取的新红包' +
+          (skippedByCoins ? '（其中 ' + skippedByCoins + ' 个因金币低于 ' + minCoins + ' 被跳过）' : ''));
+      return [];
+    }
     ranked.sort((a, b) => (b.coins - a.coins) || (b.total - a.total) || (a.waitSec - b.waitSec));
     const best = ranked[0];
-    log('[星推荐] 优选房间 ' + best.rid + '（' + best.anchor + '）：金币池 ' + best.coins + '，星光棒池 ' + best.starlight + '，等待 ' + best.waitSec + ' 秒；共 ' + ranked.length + ' 个可领红包');
+    log('[星推荐] 优选房间 ' + best.rid + '（' + best.anchor + '）：金币池 ' + best.coins + '，星光棒池 ' + best.starlight + '，等待 ' + best.waitSec + ' 秒；共 ' + ranked.length + ' 个可领红包' +
+        (minCoins > 0 ? '（金币门槛 ' + minCoins + (skippedByCoins ? '，跳过 ' + skippedByCoins + ' 个低金币红包' : '') + '）' : ''));
     return ranked;
   }
 
@@ -2177,6 +2186,8 @@
         '<div class="daf-row"><label>每日购买鱼饵上限</label><input type="number" id="dafBuyCap" min="0" max="50" value="3">' +
           '<span class="daf-hint">0=不限；建议 1~5，防止误烧鱼翅</span></div>' +
         '<div class="daf-row"><label>星推荐每次探测房间数</label><input type="number" id="dafProbeLimit" min="1" max="30" value="12"></div>' +
+        '<div class="daf-row"><label>星推荐金币门槛</label><input type="number" id="dafMinCoins" min="0" max="1000000" step="1000" value="10000">' +
+          '<span class="daf-hint">只领取红包金币池 ≥ 该值的直播间；0=不限（默认 10000）</span></div>' +
         '<div class="daf-row"><label>每个红包最多尝试次数</label><input type="number" id="dafMaxAttempts" min="1" max="5" value="5"></div>' +
         '<div class="daf-row"><label>同时打开直播间数</label><input type="number" id="dafMaxWorkers" min="1" max="10" value="5">' +
           '<span class="daf-hint">星推荐并行挂机的房间数；越多效率越高但风控风险越大，建议 1-3</span></div>' +
@@ -2245,6 +2256,7 @@
     setVal('dafCapture', s.capture, true);
     setVal('dafCaptureAll', s.captureAll, true);
     setVal('dafProbeLimit', s.star.probeLimit);
+    setVal('dafMinCoins', s.star.minCoins);
     setVal('dafMaxAttempts', s.star.maxAttempts);
     setVal('dafMaxWorkers', s.star.maxWorkers);
     setVal('dafDailyAction', s.star.dailyAction);
@@ -2268,6 +2280,7 @@
     s.capture = panel.querySelector('#dafCapture').checked;
     s.captureAll = panel.querySelector('#dafCaptureAll').checked;
     s.star.probeLimit = Math.min(30, Math.max(1, Number(panel.querySelector('#dafProbeLimit').value) || 12));
+    s.star.minCoins = Math.min(1000000, Math.max(0, Math.floor(Number(panel.querySelector('#dafMinCoins').value) || 0)));
     s.star.maxAttempts = Math.min(5, Math.max(1, Number(panel.querySelector('#dafMaxAttempts').value) || 5));
     s.star.maxWorkers = Math.min(10, Math.max(1, Number(panel.querySelector('#dafMaxWorkers').value) || 5));
     s.star.dailyAction = panel.querySelector('#dafDailyAction').value;
